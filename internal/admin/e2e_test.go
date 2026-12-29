@@ -43,6 +43,7 @@ type env struct {
 	dir     string
 	client  *http.Client
 	csrf    string
+	store   *storage.Store
 	handler http.Handler // the console, for requests from chosen addresses
 }
 
@@ -71,7 +72,7 @@ func newEnv(t *testing.T) *env {
 	console := httptest.NewServer(handler)
 	t.Cleanup(console.Close)
 	jar, _ := cookiejar.New(nil)
-	return &env{t: t, console: console.URL, s3URL: s3srv.URL, dir: dir, client: &http.Client{Jar: jar}, handler: handler}
+	return &env{t: t, console: console.URL, s3URL: s3srv.URL, dir: dir, client: &http.Client{Jar: jar}, store: store, handler: handler}
 }
 
 // call sends a console API request and decodes the JSON answer into out.
@@ -520,12 +521,82 @@ func TestGroups(t *testing.T) {
 	if code := e.call("DELETE", "/api/v1/groups/viewers", nil, nil); code != 204 {
 		t.Errorf("delete group: %d", code)
 	}
+	_, err = c.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String("photos"), Key: aws.String("cat.jpg")})
+	if smithyCode(err) != "AccessDenied" {
+		t.Errorf("deleting the group opened every bucket to its member: %v", err)
+	}
+	e.call("GET", "/api/v1/access-keys", nil, &list)
+	if k := list.AccessKeys[0]; k.AllBuckets || len(k.Buckets) != 0 || len(k.Groups) != 0 {
+		t.Errorf("member after deleting the group: %+v", k)
+	}
+	// An administrator can give it access again.
+	if code := e.call("PATCH", "/api/v1/access-keys/"+key.AccessKey, map[string]any{"allBuckets": true}, &key); code != 200 || !key.AllBuckets {
+		t.Errorf("allBuckets: %d %+v", code, key)
+	}
 	if _, err := c.PutObject(ctx, &awss3.PutObjectInput{Bucket: aws.String("photos"), Key: aws.String("y"), Body: strings.NewReader("y")}); err != nil {
-		t.Errorf("own full scope not back: %v", err)
+		t.Errorf("full access given again: %v", err)
 	}
 	var groups struct{ Groups []groupJSON }
 	if e.call("GET", "/api/v1/groups", nil, &groups); len(groups.Groups) != 0 {
 		t.Errorf("groups left: %+v", groups)
+	}
+}
+
+// What a key may use on its own, as the API takes and returns it.
+func TestOwnBuckets(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	e.call("POST", "/api/v1/buckets", map[string]string{"name": "photos"}, nil)
+	e.call("POST", "/api/v1/groups", map[string]any{"name": "team", "buckets": []string{"photos"}}, nil)
+
+	photos, none, team := []string{"photos"}, []string{}, []string{"team"}
+	for _, tc := range []struct {
+		body    map[string]any
+		status  int
+		all     bool
+		buckets int
+	}{
+		{map[string]any{}, 201, true, 0},
+		{map[string]any{"buckets": none}, 201, true, 0},
+		{map[string]any{"buckets": photos}, 201, false, 1},
+		{map[string]any{"allBuckets": false}, 201, false, 0},
+		{map[string]any{"groups": team}, 201, false, 0}, // must not become full access later
+		{map[string]any{"groups": team, "buckets": photos}, 201, false, 1},
+		{map[string]any{"allBuckets": true, "buckets": photos}, 400, false, 0},
+		{map[string]any{"allBuckets": true, "groups": team}, 400, false, 0},
+	} {
+		tc.body["name"] = "k"
+		var k keyJSON
+		if code := e.call("POST", "/api/v1/access-keys", tc.body, &k); code != tc.status || k.AllBuckets != tc.all || len(k.Buckets) != tc.buckets {
+			t.Errorf("create %v: %d %+v", tc.body, code, k)
+		}
+	}
+
+	var k keyJSON
+	e.call("POST", "/api/v1/access-keys", map[string]any{"name": "k"}, &k)
+	for _, tc := range []struct {
+		body    map[string]any
+		status  int
+		all     bool
+		buckets int
+	}{
+		{map[string]any{"name": "renamed"}, 200, true, 0},
+		{map[string]any{"buckets": photos}, 200, false, 1},
+		{map[string]any{"buckets": none}, 200, true, 0}, // as before allBuckets existed
+		{map[string]any{"allBuckets": false}, 200, false, 0},
+		{map[string]any{"readOnly": true}, 200, false, 0},
+		{map[string]any{"allBuckets": true}, 200, true, 0},
+		{map[string]any{"groups": team}, 200, false, 0}, // the answer already shows what joining took away
+		{map[string]any{"buckets": none}, 200, false, 0},
+		{map[string]any{"allBuckets": true}, 400, false, 0},
+		{map[string]any{"groups": none}, 200, false, 0},
+		{map[string]any{"groups": team, "buckets": photos}, 200, false, 1},
+		{map[string]any{"groups": none, "allBuckets": true}, 200, true, 0},
+	} {
+		var got keyJSON
+		if code := e.call("PATCH", "/api/v1/access-keys/"+k.AccessKey, tc.body, &got); code != tc.status || got.AllBuckets != tc.all || len(got.Buckets) != tc.buckets {
+			t.Errorf("patch %v: %d %+v", tc.body, code, got)
+		}
 	}
 }
 

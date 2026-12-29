@@ -112,6 +112,10 @@ func (h *Handler) record(r *http.Request, req Request, actor string, status int,
 	} else if err != nil {
 		e.Error = "InternalError"
 	}
+	if actor == unauthenticated || actor == audit.Anonymous {
+		h.opts.Audit.RecordUnidentified(e)
+		return
+	}
 	h.opts.Audit.Record(e)
 }
 

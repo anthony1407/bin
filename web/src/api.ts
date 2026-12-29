@@ -186,9 +186,11 @@ export interface AccessKey {
   expiresAt: string | null;
   lastUsedAt: string | null;
   expired: boolean;
+  /** The key's own access: every bucket, or only `buckets` (none: no access). */
+  allBuckets: boolean;
   buckets: string[];
   readOnly: boolean;
-  /** When non-empty, these groups decide the key's access instead of buckets/readOnly. */
+  /** When non-empty, these groups decide the key's access instead of allBuckets/buckets/readOnly. */
   groups: string[];
   /** Whether the key's user may sign in to the console (the password is never sent). */
   consolePassword: boolean;
@@ -371,9 +373,13 @@ export const api = {
   /** Moves objects and folders (prefixes) to the bucket's trash, server side. */
   trashObjects: (bucket: string, keys: string[], prefixes: string[]) =>
     request<{ moved: number }>("POST", `/buckets/${enc(bucket)}/trash`, { keys, prefixes }),
-  /** Moves trashed objects and folders back to where they were deleted from. */
-  restoreObjects: (bucket: string, keys: string[], prefixes: string[]) =>
-    request<{ moved: number }>("POST", `/buckets/${enc(bucket)}/trash/restore`, { keys, prefixes }),
+  /**
+   * Moves trashed objects and folders back to where they were deleted from.
+   * Unless replace is set, fails with "target_exists" (see TransferConflict)
+   * when newer files are there, without moving anything.
+   */
+  restoreObjects: (bucket: string, keys: string[], prefixes: string[], replace = false) =>
+    request<{ moved: number }>("POST", `/buckets/${enc(bucket)}/trash/restore`, { keys, prefixes, replace }),
   /**
    * Copies objects and folders into targetPrefix of targetBucket, server side.
    * With move, the originals then go to the source bucket's trash. Unless
@@ -407,6 +413,7 @@ export const api = {
   createAccessKey: (body: {
     name: string;
     expiresAt?: string;
+    allBuckets?: boolean;
     buckets?: string[];
     readOnly?: boolean;
     groups?: string[];
@@ -421,6 +428,7 @@ export const api = {
       enabled: boolean;
       expiresAt: string;
       noExpiry: boolean;
+      allBuckets: boolean;
       buckets: string[];
       readOnly: boolean;
       groups: string[];

@@ -89,7 +89,7 @@ func (h *Handler) authorize(r *http.Request, req Request, accessKey string) (con
 		}
 		// Deleted files wait in the trash to be restored or purged: no policy
 		// makes them public, whatever it covers. Listings that reach into it
-		// (a prefix of "" or ".") have its entries removed (see hideTrash).
+		// (a prefix of "" or ".") leave it out (see hiddenPrefix).
 		if strings.HasPrefix(resource, storage.TrashPrefix) || !policy.AllowsAnonymous(action, resource) {
 			return ctx, s3err.ErrAccessDenied
 		}

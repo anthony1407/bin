@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,8 +14,9 @@ import (
 )
 
 func TestScope(t *testing.T) {
-	full := Scope{}
-	ro := Scope{ReadOnly: true}
+	full := Scope{All: true}
+	ro := Scope{All: true, ReadOnly: true}
+	none := Scope{}
 	photos := Scope{Buckets: []string{"photos"}}
 	for _, tc := range []struct {
 		s      Scope
@@ -31,13 +33,19 @@ func TestScope(t *testing.T) {
 		{photos, WriteObject, "photos", true},
 		{photos, ReadObject, "backups", false},
 		{photos, ListBuckets, "", true},
+		{none, ReadObject, "x", false},
+		{none, WriteObject, "", false},
 	} {
 		if got := tc.s.Allows(tc.a, tc.bucket); got != tc.want {
 			t.Errorf("%+v.Allows(%v, %q) = %v", tc.s, tc.a, tc.bucket, got)
 		}
 	}
-	if full.String() != "" || ro.String() != `{"readOnly":true}` {
+	if full.String() != `{"all":true}` || ro.String() != `{"all":true,"readOnly":true}` {
 		t.Errorf("scope strings %q %q", full.String(), ro.String())
+	}
+	// Whatever has no scope must have no access.
+	if s, err := ParseScope(""); err != nil || s.All || s.AllowsBucket("x") {
+		t.Errorf("empty scope: %+v %v", s, err)
 	}
 	if s, _ := ParseScope(photos.String()); s.Buckets[0] != "photos" {
 		t.Errorf("round trip %+v", s)
@@ -122,7 +130,7 @@ func TestKeyring(t *testing.T) {
 		t.Errorf("credential lengths %d %d", len(ak), len(sk))
 	}
 	store.CreateAccessKey(ctx, storage.AccessKey{AccessKey: ak, SecretEnc: k.Box.Encrypt(sk), Enabled: true,
-		Scope: Scope{ReadOnly: true}.String()})
+		Scope: Scope{All: true, ReadOnly: true}.String()})
 	if s, ok := k.Secret(ak); !ok || s != sk {
 		t.Error("stored key not resolved")
 	}
@@ -154,7 +162,7 @@ func TestGroupGrants(t *testing.T) {
 	k, store := newKeyring(t)
 	ak, sk := NewCredentials()
 	// Own scope: full access, until the key joins a group.
-	store.CreateAccessKey(ctx, storage.AccessKey{AccessKey: ak, SecretEnc: k.Box.Encrypt(sk), Enabled: true})
+	store.CreateAccessKey(ctx, storage.AccessKey{AccessKey: ak, SecretEnc: k.Box.Encrypt(sk), Enabled: true, Scope: Scope{All: true}.String()})
 	if g, _ := k.Grants(ctx, ak); !g.Allows(ManageBucket, "any") {
 		t.Fatalf("own scope: %+v", g)
 	}
@@ -191,10 +199,75 @@ func TestGroupGrants(t *testing.T) {
 		t.Errorf("disabled groups still grant: %+v", g)
 	}
 
-	// Leaving every group restores the key's own scope.
+	// Leaving every group must not give back the full access it had before.
 	store.SetKeyGroups(ctx, ak, nil)
-	if g, _ := k.Grants(ctx, ak); !g.Allows(ManageBucket, "any") {
-		t.Errorf("own scope not restored: %+v", g)
+	if g, _ := k.Grants(ctx, ak); g.Allows(ReadObject, "photos") || g.Allows(ManageBucket, "any") {
+		t.Errorf("access after leaving every group: %+v", g)
+	}
+
+	// Buckets named for the key itself do come back; deleting the group works
+	// like leaving it, however the key joined.
+	for _, tc := range []struct {
+		scope Scope
+		join  func(ak string)
+		want  bool // access to photos afterwards
+	}{
+		{Scope{Buckets: []string{"photos"}}, func(ak string) { store.SetKeyGroups(ctx, ak, []string{"team"}) }, true},
+		{Scope{All: true, ReadOnly: true}, func(ak string) { store.SetKeyGroups(ctx, ak, []string{"team"}) }, false},
+		{Scope{All: true}, func(ak string) {
+			store.UpdateGroup(ctx, "team", func(g *storage.Group) error { g.Members = append(g.Members, ak); return nil })
+		}, false},
+	} {
+		if err := store.CreateGroup(ctx, storage.Group{Name: "team", Enabled: true, Scope: Scope{Buckets: []string{"inbox"}}.String()}); err != nil {
+			t.Fatal(err)
+		}
+		ak, sk := NewCredentials()
+		store.CreateAccessKey(ctx, storage.AccessKey{AccessKey: ak, SecretEnc: k.Box.Encrypt(sk), Enabled: true, Scope: tc.scope.String()})
+		tc.join(ak)
+		if g, _ := k.Grants(ctx, ak); !g.Allows(ReadObject, "inbox") || g.Allows(ReadObject, "photos") {
+			t.Errorf("%+v: not a member: %+v", tc.scope, g)
+		}
+		if err := store.DeleteGroup(ctx, "team"); err != nil {
+			t.Fatal(err)
+		}
+		if g, _ := k.Grants(ctx, ak); g.Allows(ReadObject, "photos") != tc.want || g.Allows(ReadObject, "other") {
+			t.Errorf("%+v: after deleting the group: %+v", tc.scope, g)
+		}
+	}
+}
+
+// Changing root's credentials signs administrators out, but not users.
+func TestCheckRootCredentials(t *testing.T) {
+	ctx := context.Background()
+	k, store := newKeyring(t)
+	ak, sk := NewCredentials()
+	store.CreateAccessKey(ctx, storage.AccessKey{AccessKey: ak, SecretEnc: k.Box.Encrypt(sk), Enabled: true})
+	exp := time.Now().Add(time.Hour)
+	store.CreateSession(ctx, storage.Session{TokenHash: "admin", User: "root", Expires: exp})
+	store.CreateSession(ctx, storage.Session{TokenHash: "sso", User: "openid:ana", Expires: exp})
+	store.CreateSession(ctx, storage.Session{TokenHash: "user", User: ak, AccessKey: ak, Expires: exp})
+	alive := func(hash string) bool { _, err := store.GetSession(ctx, hash); return err == nil }
+
+	for i := 0; i < 2; i++ { // first run, and a restart without changes
+		if changed, err := CheckRootCredentials(ctx, store, k); changed || err != nil {
+			t.Fatalf("run %d: %v %v", i, changed, err)
+		}
+	}
+	if !alive("admin") || !alive("sso") || !alive("user") {
+		t.Fatal("sessions ended without a change")
+	}
+	if v, _, _ := store.Setting(ctx, rootCheckSetting); v == "" || strings.Contains(v, "rootsecret") {
+		t.Errorf("stored check: %q", v)
+	}
+	k.RootSecretKey = "another-secret"
+	if changed, err := CheckRootCredentials(ctx, store, k); !changed || err != nil {
+		t.Fatalf("new secret: %v %v", changed, err)
+	}
+	if alive("admin") || alive("sso") || !alive("user") {
+		t.Errorf("after the change: admin %v, sso %v, user %v", alive("admin"), alive("sso"), alive("user"))
+	}
+	if changed, _ := CheckRootCredentials(ctx, store, k); changed {
+		t.Error("the new credentials were not remembered")
 	}
 }
 

@@ -168,6 +168,13 @@ func (h *Handler) putOpenID(w http.ResponseWriter, r *http.Request) {
 		h.storageError(w, r, err)
 		return
 	}
+	// The button's label, where people come back to and bin's own secret do
+	// not decide who gets in.
+	same := c
+	same.DisplayName, same.Scopes, same.RedirectURI, same.SecretEnc = old.DisplayName, old.Scopes, old.RedirectURI, old.SecretEnc
+	if same != old && !h.endProviderSessions(w, r, "openid:") {
+		return
+	}
 	h.opts.Log.Info("openid configuration updated", "enabled", c.Enabled, "config_url", c.ConfigURL, "client_id", c.ClientID)
 	h.getOpenID(w, r)
 }
@@ -238,6 +245,11 @@ func (h *Handler) getLDAP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) putLDAP(w http.ResponseWriter, r *http.Request) {
+	old, err := h.ldapConfig(r.Context())
+	if err != nil {
+		h.storageError(w, r, err)
+		return
+	}
 	c, ok := h.readLDAPConfig(w, r, true)
 	if !ok {
 		return
@@ -246,8 +258,24 @@ func (h *Handler) putLDAP(w http.ResponseWriter, r *http.Request) {
 		h.storageError(w, r, err)
 		return
 	}
+	same := c
+	same.LookupPasswordEnc = old.LookupPasswordEnc // bin's own password does not decide who gets in
+	if same != old && !h.endProviderSessions(w, r, "ldap:") {
+		return
+	}
 	h.opts.Log.Info("ldap configuration updated", "enabled", c.Enabled, "server", c.ServerAddr, "tls", c.TLSMode)
 	h.getLDAP(w, r)
+}
+
+// endProviderSessions signs out everyone who came in through an identity
+// provider whose configuration changed: with the new one (turned off, another
+// admin group) they might not get in. Whoever makes the change stays.
+func (h *Handler) endProviderSessions(w http.ResponseWriter, r *http.Request, userPrefix string) bool {
+	if err := h.opts.Store.DeleteAdminSessions(r.Context(), userPrefix, sessionOf(r).TokenHash); err != nil {
+		h.storageError(w, r, err)
+		return false
+	}
+	return true
 }
 
 // readLDAPConfig reads and validates an LDAP configuration from the body,

@@ -18,7 +18,7 @@ type Group struct {
 	Description string
 	Enabled     bool
 	Created     time.Time
-	Scope       string   // opaque to storage
+	Scope       string   // JSON, interpreted by package auth
 	Members     []string // access keys, sorted
 }
 
@@ -141,6 +141,19 @@ func (s *Store) UpdateGroup(ctx context.Context, name string, fn func(*Group) er
 	return g, err
 }
 
+// joinGroup adds an access key to a group. A key in a group takes its access
+// from it, and must not get every bucket when the group is deleted or the key
+// leaves it: joining takes that away from the key's own scope for good.
+// Buckets the scope names are kept.
+func joinGroup(ctx context.Context, tx *sql.Tx, group, accessKey string) error {
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO group_members (group_name, access_key) VALUES (?, ?)`, group, accessKey); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE access_keys SET scope = json_remove(scope, '$.all')
+		WHERE access_key = ? AND CASE WHEN json_valid(scope) THEN json_extract(scope, '$.all') END`, accessKey)
+	return err
+}
+
 // setMembers replaces the members of a group.
 func setMembers(ctx context.Context, tx *sql.Tx, group string, keys []string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM group_members WHERE group_name = ?`, group); err != nil {
@@ -154,14 +167,15 @@ func setMembers(ctx context.Context, tx *sql.Tx, group string, keys []string) er
 			}
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO group_members (group_name, access_key) VALUES (?, ?)`, group, k); err != nil {
+		if err := joinGroup(ctx, tx, group, k); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// DeleteGroup removes a group; its members keep their own scope again.
+// DeleteGroup removes a group. Members in no other group are left with the
+// buckets their own scope names, or with no access (see joinGroup).
 func (s *Store) DeleteGroup(ctx context.Context, name string) error {
 	res, err := s.exec(ctx, `DELETE FROM groups WHERE name = ?`, name)
 	if err != nil {
@@ -213,7 +227,7 @@ func (s *Store) SetKeyGroups(ctx context.Context, accessKey string, groups []str
 				}
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO group_members (group_name, access_key) VALUES (?, ?)`, g, accessKey); err != nil {
+			if err := joinGroup(ctx, tx, g, accessKey); err != nil {
 				return err
 			}
 		}

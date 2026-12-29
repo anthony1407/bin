@@ -17,10 +17,12 @@ type keyJSON struct {
 	ExpiresAt *time.Time `json:"expiresAt"`
 	LastUsed  *time.Time `json:"lastUsedAt"`
 	Expired   bool       `json:"expired"`
-	Buckets   []string   `json:"buckets"`
-	ReadOnly  bool       `json:"readOnly"`
+	// The key's own access: every bucket, or the ones named (none: no access).
+	AllBuckets bool     `json:"allBuckets"`
+	Buckets    []string `json:"buckets"`
+	ReadOnly   bool     `json:"readOnly"`
 	// Groups the key belongs to; when there are any, they decide its access
-	// and Buckets/ReadOnly are not used.
+	// and AllBuckets/Buckets/ReadOnly are not used.
 	Groups []string `json:"groups"`
 	// ConsolePassword says whether the key's user may sign in to the console
 	// (the password itself is never sent back).
@@ -70,7 +72,7 @@ func toKeyJSON(k storage.AccessKey) keyJSON {
 	return keyJSON{
 		AccessKey: k.AccessKey, Name: k.Name, Enabled: k.Enabled, CreatedAt: k.Created,
 		ExpiresAt: optionalTime(k.Expires), LastUsed: optionalTime(k.LastUsed),
-		Expired: !k.Expires.IsZero() && time.Now().After(k.Expires), Buckets: buckets, ReadOnly: scope.ReadOnly,
+		Expired: !k.Expires.IsZero() && time.Now().After(k.Expires), AllBuckets: scope.All, Buckets: buckets, ReadOnly: scope.ReadOnly,
 		Groups: []string{}, ConsolePassword: k.PasswordHash != "", CanCreateBuckets: k.CanCreateBuckets,
 		TOTP: k.TOTPSecretEnc != "",
 	}
@@ -109,15 +111,36 @@ func (h *Handler) validateBuckets(w http.ResponseWriter, r *http.Request, bucket
 	return true
 }
 
+// ownBuckets reads a key's own buckets from a request. Without allBuckets, an
+// empty list means every bucket, except for a key in groups: that one gets
+// none, as its access comes from them and must end with them.
+func ownBuckets(w http.ResponseWriter, buckets []string, all *bool, inGroups bool) (auth.Scope, bool) {
+	s := auth.Scope{All: len(buckets) == 0 && !inGroups, Buckets: buckets}
+	if all != nil {
+		s.All = *all
+	}
+	switch {
+	case s.All && len(buckets) > 0:
+		writeError(w, http.StatusBadRequest, "invalid_scope", "Choose every bucket or a list of them, not both.")
+		return s, false
+	case s.All && inGroups:
+		writeError(w, http.StatusBadRequest, "invalid_scope",
+			"A key in a group takes its access from the group: it cannot have every bucket on its own too.")
+		return s, false
+	}
+	return s, true
+}
+
 // createKey generates a new access key. The secret appears only in this
 // response; bin stores it encrypted and never shows it again.
 func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Name      string     `json:"name"`
-		ExpiresAt *time.Time `json:"expiresAt"`
-		Buckets   []string   `json:"buckets"`
-		ReadOnly  bool       `json:"readOnly"`
-		Groups    []string   `json:"groups"`
+		Name       string     `json:"name"`
+		ExpiresAt  *time.Time `json:"expiresAt"`
+		AllBuckets *bool      `json:"allBuckets"`
+		Buckets    []string   `json:"buckets"`
+		ReadOnly   bool       `json:"readOnly"`
+		Groups     []string   `json:"groups"`
 		// Optional: lets the user sign in to the console right away.
 		Password         string `json:"password"`
 		CanCreateBuckets bool   `json:"canCreateBuckets"`
@@ -143,6 +166,11 @@ func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 	if !h.validateGroups(w, r, in.Groups) {
 		return
 	}
+	scope, ok := ownBuckets(w, in.Buckets, in.AllBuckets, len(in.Groups) > 0)
+	if !ok {
+		return
+	}
+	scope.ReadOnly = in.ReadOnly
 	ak, sk := auth.NewCredentials()
 	setAuditResource(r, ak)
 	k := storage.AccessKey{
@@ -150,7 +178,7 @@ func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 		SecretEnc: h.opts.Keys.Box.Encrypt(sk),
 		Name:      in.Name,
 		Enabled:   true,
-		Scope:     auth.Scope{Buckets: in.Buckets, ReadOnly: in.ReadOnly}.String(),
+		Scope:     scope.String(),
 
 		PasswordHash:     passwordHash,
 		CanCreateBuckets: in.CanCreateBuckets,
@@ -188,13 +216,14 @@ func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 // removes the expiry.
 func (h *Handler) updateKey(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Name      *string    `json:"name"`
-		Enabled   *bool      `json:"enabled"`
-		ExpiresAt *time.Time `json:"expiresAt"`
-		NoExpiry  bool       `json:"noExpiry"`
-		Buckets   *[]string  `json:"buckets"`
-		ReadOnly  *bool      `json:"readOnly"`
-		Groups    *[]string  `json:"groups"` // replaces the key's groups
+		Name       *string    `json:"name"`
+		Enabled    *bool      `json:"enabled"`
+		ExpiresAt  *time.Time `json:"expiresAt"`
+		NoExpiry   bool       `json:"noExpiry"`
+		AllBuckets *bool      `json:"allBuckets"`
+		Buckets    *[]string  `json:"buckets"`
+		ReadOnly   *bool      `json:"readOnly"`
+		Groups     *[]string  `json:"groups"` // replaces the key's groups
 
 		CanCreateBuckets *bool `json:"canCreateBuckets"`
 	}
@@ -208,6 +237,30 @@ func (h *Handler) updateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.Groups != nil && !h.validateGroups(w, r, *in.Groups) {
 		return
+	}
+	var own *auth.Scope // the new buckets, if the request changes them
+	if in.Buckets != nil || in.AllBuckets != nil {
+		groups, buckets := []string{}, []string{}
+		if in.Groups != nil {
+			groups = *in.Groups
+		} else {
+			current, err := h.opts.Store.KeyGroups(r.Context(), ak)
+			if err != nil {
+				h.storageError(w, r, err)
+				return
+			}
+			for _, g := range current {
+				groups = append(groups, g.Name)
+			}
+		}
+		if in.Buckets != nil {
+			buckets = *in.Buckets
+		}
+		s, ok := ownBuckets(w, buckets, in.AllBuckets, len(groups) > 0)
+		if !ok {
+			return
+		}
+		own = &s
 	}
 	k, err := h.opts.Store.UpdateAccessKey(r.Context(), ak, func(k *storage.AccessKey) error {
 		if k.Internal {
@@ -225,8 +278,8 @@ func (h *Handler) updateKey(w http.ResponseWriter, r *http.Request) {
 		} else if in.ExpiresAt != nil {
 			k.Expires = *in.ExpiresAt
 		}
-		if in.Buckets != nil {
-			scope.Buckets = *in.Buckets
+		if own != nil {
+			scope.All, scope.Buckets = own.All, own.Buckets
 		}
 		if in.ReadOnly != nil {
 			scope.ReadOnly = *in.ReadOnly
@@ -238,7 +291,9 @@ func (h *Handler) updateKey(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err == nil && in.Groups != nil {
-		err = h.opts.Store.SetKeyGroups(r.Context(), ak, *in.Groups)
+		if err = h.opts.Store.SetKeyGroups(r.Context(), ak, *in.Groups); err == nil {
+			k, err = h.opts.Store.GetAccessKey(r.Context(), ak) // joining a group may narrow its own access
+		}
 	}
 	if err != nil {
 		h.storageError(w, r, err)

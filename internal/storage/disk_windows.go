@@ -1,11 +1,11 @@
 //go:build windows
 
-package admin
+package storage
 
 import "golang.org/x/sys/windows"
 
-// diskSpace returns the size and free space of the volume holding dir.
-func diskSpace(dir string) (total, free uint64, err error) {
+// DiskSpace returns the size and free space of the volume holding dir.
+func DiskSpace(dir string) (total, free uint64, err error) {
 	path, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return 0, 0, err

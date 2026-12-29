@@ -167,6 +167,15 @@ func TestE2ETrashIsNeverPublic(t *testing.T) {
 			}
 		}
 	}
+	// Nor do the markers of short pages name what is in it.
+	e.store.SetBucketPolicy(ctx, "site", auth.Policy{Mode: "public"}.String())
+	for _, u := range []string{"/site?list-type=2&max-keys=1", "/site?max-keys=1", "/site?max-keys=1&delimiter=/"} {
+		code, body := anon(t, "GET", e.url+u, "")
+		if code != 200 || !strings.Contains(body, "<Key>index.html</Key>") || !strings.Contains(body, "<IsTruncated>false</IsTruncated>") ||
+			strings.Contains(body, "Next") {
+			t.Errorf("%s: %d %s", u, code, body)
+		}
+	}
 	// Signed requests still see it: the console and the bucket's users do.
 	if out, err := e.root.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{Bucket: aws.String("site"), Prefix: aws.String(".trash/")}); err != nil || len(out.Contents) != 1 {
 		t.Errorf("signed listing of the trash: %v %v", out, err)

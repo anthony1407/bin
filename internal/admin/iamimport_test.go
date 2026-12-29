@@ -29,9 +29,9 @@ func TestScopeFromIAM(t *testing.T) {
 		ok        bool
 	}{
 		{"readwrite", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}`,
-			auth.Scope{}, true},
+			auth.Scope{All: true}, true},
 		{"readonly", `{"Statement":[{"Effect":"Allow","Action":["s3:GetBucketLocation","s3:GetObject"],"Resource":["arn:aws:s3:::*"]}]}`,
-			auth.Scope{ReadOnly: true}, true},
+			auth.Scope{All: true, ReadOnly: true}, true},
 		{"one bucket, account-level actions on *", `{"Statement":[
 			{"Effect":"Allow","Action":["s3:ListAllMyBuckets","s3:GetBucketLocation"],"Resource":["arn:aws:s3:::*"]},
 			{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::photos","arn:aws:s3:::photos/*"]}]}`,

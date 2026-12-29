@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+
+	"bin/internal/storage"
 )
 
 // fakeIdP is a minimal OpenID Connect provider: discovery, JWKS, an
@@ -144,6 +147,26 @@ func TestOpenIDSignIn(t *testing.T) {
 		t.Errorf("session user %q", u)
 	}
 
+	// Saving the same, or another label, signs nobody out; another admin
+	// group does, except whoever makes the change.
+	cfg["displayName"] = "SSO"
+	e.call("PUT", "/api/v1/identity/openid", cfg, nil)
+	if u := sessionUserOf(t, client, e.console); u != "openid:ana" {
+		t.Errorf("a cosmetic change ended the session: %q", u)
+	}
+	cfg["adminValue"] = "others"
+	if code := e.call("PUT", "/api/v1/identity/openid", cfg, nil); code != 200 {
+		t.Fatalf("change the admin group: %d", code)
+	}
+	if u := sessionUserOf(t, client, e.console); u != "" {
+		t.Errorf("session outlived the admin group it came from: %q", u)
+	}
+	if code := e.call("GET", "/api/v1/info", nil, nil); code != 200 {
+		t.Errorf("root was signed out too: %d", code)
+	}
+	cfg["adminValue"] = "bin-admins"
+	e.call("PUT", "/api/v1/identity/openid", cfg, nil)
+
 	// Anyone else is sent back to the login page with a reason.
 	idp.groups = []string{"dev"}
 	client, final = e.openIDSignIn()
@@ -222,6 +245,43 @@ func TestLDAPFilterEscaping(t *testing.T) {
 	got = fillFilter("(member=%d)", "", "cn=a*,dc=x")
 	if got != `(member=cn=a\2a,dc=x)` {
 		t.Errorf("DN not escaped: %s", got)
+	}
+}
+
+// Administrators who came in through LDAP leave when its configuration
+// changes or is turned off, but not when it is saved unchanged.
+func TestLDAPChangeEndsSessions(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.login()
+	store := e.store
+	cfg := map[string]any{
+		"enabled": true, "serverAddr": "ldap.example.com:636", "tlsMode": "tls", "lookupBindPassword": "s3cret",
+		"userDnSearchBase": "ou=people,dc=example,dc=com", "userDnSearchFilter": "(uid=%s)",
+		"groupSearchBase": "ou=groups,dc=example,dc=com", "groupSearchFilter": "(member=%d)",
+		"adminGroupDn": "cn=admins,ou=groups,dc=example,dc=com",
+	}
+	for i, tc := range []struct {
+		key   string
+		value any
+		alive bool
+	}{
+		{"", nil, false}, // first configuration
+		{"", nil, true},  // the same again, password included
+		{"adminGroupDn", "cn=others,ou=groups,dc=example,dc=com", false},
+		{"enabled", false, false},
+	} {
+		if tc.key != "" {
+			cfg[tc.key] = tc.value
+		}
+		store.CreateSession(ctx, storage.Session{TokenHash: "ana", User: "ldap:ana", Expires: time.Now().Add(time.Hour)})
+		if code := e.call("PUT", "/api/v1/identity/ldap", cfg, nil); code != 200 {
+			t.Fatalf("step %d: %d", i, code)
+		}
+		if _, err := store.GetSession(ctx, "ana"); (err == nil) != tc.alive {
+			t.Errorf("step %d: session alive = %v, want %v", i, err == nil, tc.alive)
+		}
+		store.DeleteSession(ctx, "ana")
 	}
 }
 

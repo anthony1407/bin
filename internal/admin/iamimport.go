@@ -226,7 +226,7 @@ func (h *Handler) importIAM(ctx context.Context, iam *remoteIAM) (iamImportResul
 
 	// localize keeps a scope to the buckets that exist here.
 	localize := func(s auth.Scope) (auth.Scope, string, string, bool) {
-		if len(s.Buckets) == 0 {
+		if s.All {
 			return s, "", "", true
 		}
 		var kept, missing []string
@@ -373,8 +373,8 @@ func (h *Handler) importIAM(ctx context.Context, iam *remoteIAM) (iamImportResul
 			return
 		}
 		if len(groups) == 0 && scope == nil {
-			// Without groups a key has its own scope, and an empty one is full
-			// access: never hand that out by accident.
+			// Without groups a key has its own scope, left empty here: it could
+			// do nothing, so it is not enabled either.
 			enabled = false
 			if note == "" {
 				note = "No access bin can grant: it was created disabled. Add it to a group before enabling it."
@@ -482,7 +482,7 @@ func (h *Handler) importIAM(ctx context.Context, iam *remoteIAM) (iamImportResul
 		}
 		if sa.ImpliedPolicy {
 			if rootParent {
-				full := auth.Scope{}
+				full := auth.Scope{All: true}
 				createKey("accessKey", sa.AccessKey, name, sa.ParentUser, enabled, sa.Expiration, nil, &full,
 					"Full access, like its user, MinIO's root user.")
 			} else {

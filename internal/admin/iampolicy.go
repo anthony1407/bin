@@ -183,14 +183,14 @@ func scopeFromIAM(doc []byte) (auth.Scope, string, bool) {
 	hasWrite := allWrite || len(write) > 0
 	if !hasWrite {
 		if all {
-			return auth.Scope{ReadOnly: true}, "", true
+			return auth.Scope{All: true, ReadOnly: true}, "", true
 		}
 		return auth.Scope{Buckets: sortedKeys(read), ReadOnly: true}, "", true
 	}
 	// bin gives one access level to all the scope's buckets: reading more
 	// buckets than it may write is not expressible.
 	if allWrite {
-		return auth.Scope{}, "", true
+		return auth.Scope{All: true}, "", true
 	}
 	if all {
 		return auth.Scope{}, "it gives read access to every bucket but write access to some", false
@@ -286,9 +286,9 @@ func sortedKeys(m map[string]bool) []string {
 func intersectScopes(a, b auth.Scope) (auth.Scope, bool) {
 	out := auth.Scope{ReadOnly: a.ReadOnly || b.ReadOnly}
 	switch {
-	case len(a.Buckets) == 0:
-		out.Buckets = b.Buckets
-	case len(b.Buckets) == 0:
+	case a.All:
+		out.All, out.Buckets = b.All, b.Buckets
+	case b.All:
 		out.Buckets = a.Buckets
 	default:
 		for _, x := range a.Buckets {

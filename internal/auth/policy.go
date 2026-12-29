@@ -27,13 +27,15 @@ func (a Action) writes() bool { return a == WriteObject || a == DeleteObject || 
 
 // --- access key scope -------------------------------------------------------------
 
-// Scope restricts what an access key may do. The zero value is full access.
+// Scope is what an access key may do. The zero value is no access: reaching
+// every bucket has to be said, so that a scope left empty never grants it.
 type Scope struct {
-	Buckets  []string `json:"buckets,omitempty"` // empty: every bucket
+	All      bool     `json:"all,omitempty"`     // every bucket, future ones included
+	Buckets  []string `json:"buckets,omitempty"` // or only these
 	ReadOnly bool     `json:"readOnly,omitempty"`
 }
 
-// ParseScope reads a stored scope; "" is full access.
+// ParseScope reads a stored scope; "" is no access.
 func ParseScope(s string) (Scope, error) {
 	var sc Scope
 	if s == "" {
@@ -45,16 +47,13 @@ func ParseScope(s string) (Scope, error) {
 
 // String is the stored form of the scope.
 func (s Scope) String() string {
-	if len(s.Buckets) == 0 && !s.ReadOnly {
-		return ""
-	}
 	b, _ := json.Marshal(s)
 	return string(b)
 }
 
 // AllowsBucket reports whether the key may touch bucket at all.
 func (s Scope) AllowsBucket(bucket string) bool {
-	return len(s.Buckets) == 0 || slices.Contains(s.Buckets, bucket)
+	return s.All || slices.Contains(s.Buckets, bucket)
 }
 
 // Allows reports whether the key may perform a on bucket.
@@ -71,7 +70,7 @@ func (s Scope) Allows(a Action, bucket string) bool {
 type Grants []Scope
 
 // FullAccess is what root has.
-var FullAccess = Grants{{}}
+var FullAccess = Grants{{All: true}}
 
 // AllowsBucket reports whether some scope lets the key touch bucket.
 func (g Grants) AllowsBucket(bucket string) bool {

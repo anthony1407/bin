@@ -55,7 +55,11 @@ Rules for every other endpoint:
 - A browser `Origin` header must match the host, or `403 bad_origin`.
 - After 10 failed sign-ins from one IP within 15 minutes, `POST /login`
   answers `429` with `Retry-After`.
-- Sessions last 12 hours.
+- Sessions last 12 hours. Changing root's credentials (at the next start) ends
+  every admin session; changing an identity provider's configuration, or
+  turning it off, ends the sessions opened through it, except the one that
+  makes the change. Someone removed from the directory keeps an open session
+  until it expires, or until it is ended in the sessions list.
 
 Errors always look like `{"error": "<code>", "message": "<human text>"}`.
 
@@ -91,7 +95,12 @@ A bucket is
 `{"name","createdAt","objects","size","quotaBytes","policy","tags","versioning","cors"}`.
 `versioning` is `""` (never versioned), `"Enabled"` or `"Suspended"`; a
 versioned bucket never returns to `""`, as in S3. With versioning, `objects`
-and `size` count every stored version, as the quota does.
+and `size` count every stored version, as the quota does. The quota also
+counts the parts of unfinished multipart uploads, until they are completed or
+aborted.
+
+Uploads are refused with `507 disk_full` (`InsufficientStorage` in S3) when they
+would leave less than 256 MiB free on the data disk (5% of disks under 5 GB).
 
 A CORS rule is
 `{"id"?, "allowedOrigins": [...], "allowedMethods": [...], "allowedHeaders"?: [...], "exposeHeaders"?: [...], "maxAgeSeconds"?}`,
@@ -136,6 +145,9 @@ Object keys travel in the `key` query parameter (URL-encoded).
 | `POST /api/v1/buckets/{bucket}/folders` | `{"prefix"}` | `201`; creates the empty `prefix/` object |
 | `DELETE /api/v1/buckets/{bucket}/objects` | `{"keys": [...], "prefixes": [...]}` | `{"deleted": n}`; in a versioned bucket each delete adds a delete marker and keeps the versions |
 | `POST /api/v1/buckets/{bucket}/copy` | `{"keys": [...], "prefixes": [...], "targetBucket"?, "targetPrefix"?, "move"?, "replace"?}` | `{"copied": n, "trashed": n}`; copies or moves files and folders into `targetPrefix`. `409 target_exists` with `{"conflicts": [up to 20 keys], "more"}` if files there would be replaced, unless `replace` is true; `409 duplicate_target` if two items would land on the same key. Nothing is transferred on a `409` |
+| `POST /api/v1/buckets/{bucket}/trash` | `{"keys": [...], "prefixes": [...]}` | `{"moved": n}`: moves files and folders under `.trash/`, keeping their path |
+| `POST /api/v1/buckets/{bucket}/trash/restore` | `{"keys": [...], "prefixes": [...], "replace"?}`, all under `.trash/` | `{"moved": n}`: moves them back. `409 target_exists`, as in copy, if newer files have taken their place, unless `replace` is true; nothing is moved then |
+| `PUT /api/v1/buckets/{bucket}/trash/retention` | `{"days": 0..3650}` (0: keep until emptied) | bucket |
 | `POST /api/v1/buckets/{bucket}/share` | `{"key", "expiresIn": seconds, "download": bool}` | `{"id", "url", "expiresAt"}` |
 | `GET /api/v1/buckets/{bucket}/shares?key=` | | `{"links": [{"id","url","download","createdBy","createdAt","expiresAt"}]}`: the object's live links, longest-lived first |
 | `DELETE /api/v1/shares/{id}` | | `204`; that link stops working at once, the others keep working |
@@ -164,20 +176,24 @@ over a week ago are forgotten.
 | Method and path | Body | Response |
 |---|---|---|
 | `GET /api/v1/access-keys` | | `{"accessKeys": [key]}` (never secrets) |
-| `POST /api/v1/access-keys` | `{"name", "expiresAt"?, "buckets"?: [...], "readOnly"?, "groups"?: [...], "password"?, "canCreateBuckets"?}` | `201` key **with `secretKey`**, shown only this once |
-| `PATCH /api/v1/access-keys/{key}` | any of `name`, `enabled`, `expiresAt`, `noExpiry`, `buckets`, `readOnly`, `groups` (replaces the key's groups), `canCreateBuckets` | key |
+| `POST /api/v1/access-keys` | `{"name", "expiresAt"?, "allBuckets"?, "buckets"?: [...], "readOnly"?, "groups"?: [...], "password"?, "canCreateBuckets"?}` | `201` key **with `secretKey`**, shown only this once |
+| `PATCH /api/v1/access-keys/{key}` | any of `name`, `enabled`, `expiresAt`, `noExpiry`, `allBuckets`, `buckets`, `readOnly`, `groups` (replaces the key's groups), `canCreateBuckets` | key |
 | `DELETE /api/v1/access-keys/{key}` | | `204`; its console sessions end, and it stops owning the buckets it created |
 | `PUT /api/v1/access-keys/{key}/password` | `{"password"}` | `204`: sets the user's console password; their sessions end |
 | `DELETE /api/v1/access-keys/{key}/password` | | `204`: the user can no longer sign in to the console; S3 access unchanged |
 | `DELETE /api/v1/access-keys/{key}/totp` | | `204`: removes the user's second factor (lost phone) |
 
 A key is
-`{"accessKey","name","enabled","createdAt","expiresAt","lastUsedAt","expired","buckets","readOnly","groups","consolePassword","canCreateBuckets","totp"}`
+`{"accessKey","name","enabled","createdAt","expiresAt","lastUsedAt","expired","allBuckets","buckets","readOnly","groups","consolePassword","canCreateBuckets","totp"}`
 (`consolePassword` says whether one is set; it is never sent back).
 Buckets record who created them (`createdBy` in bucket bodies); a key that
 creates a bucket (console or S3, root excepted) owns it: read-write access to
 it, whatever its scope, until the key is deleted.
-An empty `buckets` list means every bucket. Secrets are stored encrypted with
+`allBuckets` gives a key every bucket, future ones included; without it, the
+key may use the ones in `buckets`, and none if the list is empty. When a
+request leaves `allBuckets` out, an empty `buckets` list means every bucket
+for a key without groups, and none for a key in groups. `400 invalid_scope` if
+`allBuckets` is combined with a list or with groups. Secrets are stored encrypted with
 the master key (`BIN_MASTER_KEY`, or `.bin/master.key` in the data directory).
 
 ### Groups
@@ -191,12 +207,15 @@ the master key (`BIN_MASTER_KEY`, or `.bin/master.key` in the data directory).
 
 A group is
 `{"name","description","enabled","createdAt","buckets","readOnly","members"}`.
-Names use 1-64 letters, digits, `.`, `_` and `-`.
+Names use 1-64 letters, digits, `.`, `_` and `-`. An empty `buckets` list means
+every bucket.
 
 A key that belongs to at least one group gets its access from its groups,
 not from its own `buckets`/`readOnly`: it may do what any one of its
 **enabled** groups allows. A key whose groups are all disabled has no access.
-Leaving every group (or deleting the group) restores the key's own scope.
+Joining a group takes `allBuckets` away from the key for good. After leaving
+every group, or when its last group is deleted, a key keeps only the buckets
+its own list names: none, if it is empty.
 
 ### Identity providers (OpenID Connect and LDAP)
 
@@ -409,5 +428,8 @@ Recorded: console sign-ins (the typed access key only when it is root's) and
 every console change; S3 operations that change data (CreateBucket,
 DeleteBucket, bucket tagging, PutObject, CopyObject, CompleteMultipartUpload,
 AbortMultipartUpload, DeleteObject, DeleteObjects) and every request refused
-with 403. Reads are not recorded. Entries older than `auditRetentionDays`
+with 403. Reads are not recorded. Refused requests of senders that are not
+identified (unsigned, wrong signature, not signed in) are recorded one by one
+up to 60 a minute per address and 600 in all; the rest are summed up in one
+`RefusedRequests` entry a minute, per source. Entries older than `auditRetentionDays`
 (default 30) are deleted hourly.

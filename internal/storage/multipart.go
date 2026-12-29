@@ -146,6 +146,10 @@ func (s *Store) PutPart(ctx context.Context, bucket, key, uploadID string, n int
 	if err != nil {
 		return PartInfo{}, err
 	}
+	// Fail fast, before reading the body, when the quota is clearly exceeded.
+	if err := checkPartQuota(ctx, s.read, bucket, uploadID, n, size); err != nil {
+		return PartInfo{}, err
+	}
 	algs := opts.Checksums
 	if a := u.ChecksumAlgorithm; a != "" && !containsAlg(algs, a) {
 		algs = append(algs, a)
@@ -175,6 +179,9 @@ func (s *Store) PutPart(ctx context.Context, bucket, key, uploadID string, n int
 		if _, err := loadUpload(ctx, tx, bucket, key, uploadID); err != nil {
 			return err // aborted or completed meanwhile
 		}
+		if err := checkPartQuota(ctx, tx, bucket, uploadID, n, part.Size); err != nil {
+			return err
+		}
 		var old string
 		err := tx.QueryRowContext(ctx, `DELETE FROM upload_parts WHERE upload_id = ? AND part_number = ? RETURNING blob`,
 			uploadID, n).Scan(&old)
@@ -197,6 +204,21 @@ func (s *Store) PutPart(ctx context.Context, bucket, key, uploadID string, n int
 	}
 	s.collect(ctx, replaced...)
 	return part, nil
+}
+
+// checkPartQuota is checkQuota for a part of size bytes, which may replace an
+// earlier upload of the same part.
+func checkPartQuota(ctx context.Context, q rowsQuerier, bucket, uploadID string, n int, size int64) error {
+	bid, err := bucketID(ctx, q, bucket)
+	if err != nil {
+		return err
+	}
+	var old int64
+	err = q.QueryRowContext(ctx, `SELECT size FROM upload_parts WHERE upload_id = ? AND part_number = ?`, uploadID, n).Scan(&old)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return checkQuota(ctx, q, bid, size-old)
 }
 
 // CopyPartOptions configures CopyPart.
@@ -362,7 +384,7 @@ func (s *Store) AbortUpload(ctx context.Context, bucket, key, uploadID string) e
 	return nil
 }
 
-// dropUpload deletes an upload row (parts cascade) and queues the part blobs.
+// dropUpload deletes an upload row (a trigger deletes its parts) and queues the part blobs.
 func (s *Store) dropUpload(ctx context.Context, tx *sql.Tx, uploadID string) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT blob FROM upload_parts WHERE upload_id = ?`, uploadID)
 	if err != nil {
@@ -463,9 +485,6 @@ func (s *Store) CompleteUpload(ctx context.Context, bucket, key, uploadID string
 			return err
 		}
 		info.VersionID = versionID
-		if err := checkQuota(ctx, tx, bid, info.Size); err != nil {
-			return err
-		}
 		dropped = replaced
 		// Parts uploaded but not listed are discarded with the upload.
 		used := map[int]bool{}
@@ -483,6 +502,10 @@ func (s *Store) CompleteUpload(ctx context.Context, bucket, key, uploadID string
 		}
 		dropped = append(dropped, unused...)
 		if _, err := tx.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, uploadID); err != nil {
+			return err
+		}
+		// Now that its parts no longer count, or they would count twice.
+		if err := checkQuota(ctx, tx, bid, info.Size); err != nil {
 			return err
 		}
 		_, err = insertLatest(ctx, tx, bid, info)

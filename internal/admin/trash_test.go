@@ -59,6 +59,50 @@ func TestTrashAndRestore(t *testing.T) {
 	}
 }
 
+// Restoring over a file saved after the delete would lose it: it asks first.
+func TestRestoreWarnsBeforeReplacing(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	e.call("POST", "/api/v1/buckets", map[string]string{"name": "docs"}, nil)
+	size := func(key string) int64 {
+		var o struct{ Size int64 }
+		if e.call("GET", "/api/v1/buckets/docs/object?key="+key, nil, &o) != 200 {
+			return -1
+		}
+		return o.Size
+	}
+	upload := func(key, body string) { e.call("PUT", "/api/v1/buckets/docs/upload?key="+key, body, nil) }
+	upload("a.txt", "old")
+	upload("dir/b.txt", "old")
+	e.call("POST", "/api/v1/buckets/docs/folders", map[string]string{"prefix": "dir/"}, nil)
+	if code := e.call("POST", "/api/v1/buckets/docs/trash", map[string]any{"keys": []string{"a.txt"}, "prefixes": []string{"dir/"}}, nil); code != 200 {
+		t.Fatalf("trash: %d", code)
+	}
+	upload("a.txt", "newer")
+	// The folder's own marker is back too: replacing it loses nothing.
+	e.call("POST", "/api/v1/buckets/docs/folders", map[string]string{"prefix": "dir/"}, nil)
+
+	restore := map[string]any{"keys": []string{".trash/a.txt"}, "prefixes": []string{".trash/dir/"}}
+	var c transferConflict
+	if code := e.call("POST", "/api/v1/buckets/docs/trash/restore", restore, &c); code != 409 || c.Error != "target_exists" ||
+		len(c.Conflicts) != 1 || c.Conflicts[0] != "a.txt" || c.More {
+		t.Fatalf("restore over a newer file: %d %+v", code, c)
+	}
+	if size("a.txt") != 5 || size(".trash/a.txt") != 3 || size("dir/b.txt") != -1 {
+		t.Errorf("the refused restore moved files: %d %d %d", size("a.txt"), size(".trash/a.txt"), size("dir/b.txt"))
+	}
+	// Trashing never asks: it replaces what is in the trash, as before.
+	restore["replace"] = true
+	if code := e.call("POST", "/api/v1/buckets/docs/trash/restore", restore, nil); code != 200 || size("a.txt") != 3 || size("dir/b.txt") != 3 {
+		t.Errorf("confirmed restore: %d, a.txt %d, dir/b.txt %d", code, size("a.txt"), size("dir/b.txt"))
+	}
+	e.call("POST", "/api/v1/buckets/docs/trash", map[string]any{"keys": []string{"a.txt"}}, nil)
+	upload("a.txt", "newer")
+	if code := e.call("POST", "/api/v1/buckets/docs/trash", map[string]any{"keys": []string{"a.txt"}}, nil); code != 200 {
+		t.Errorf("trashing the same name twice: %d", code)
+	}
+}
+
 // In a versioned bucket, emptying the trash, deleting from it, restoring from
 // it and its retention must free the space of the trashed copies, while the
 // original key keeps its history.

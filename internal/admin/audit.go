@@ -144,7 +144,8 @@ func (h *Handler) audited(pattern string, next http.HandlerFunc) http.HandlerFun
 			return
 		}
 		ai := &auditInfo{}
-		if sess, ok := r.Context().Value(sessionKey{}).(storage.Session); ok {
+		sess, signedIn := r.Context().Value(sessionKey{}).(storage.Session)
+		if signedIn {
 			ai.actor = sess.User
 		}
 		r = r.WithContext(context.WithValue(r.Context(), auditKey{}, ai))
@@ -176,6 +177,10 @@ func (h *Handler) audited(pattern string, next http.HandlerFunc) http.HandlerFun
 		}
 		if e.Status < 400 {
 			e.Size = ai.size
+		}
+		if !signedIn {
+			h.opts.Audit.RecordUnidentified(e)
+			return
 		}
 		h.opts.Audit.Record(e)
 	}

@@ -34,15 +34,27 @@ type txRequest struct {
 	ctx  context.Context
 	fn   func(context.Context, *sql.Tx) error
 	done chan error
+	// quiet: it only writes what no cache holds (the audit log), so the
+	// caches stay valid.
+	quiet bool
 }
 
 // tx runs fn in a write transaction, possibly sharing its commit with other
 // concurrent ones. It returns once the outcome is durable (or failed).
 func (s *Store) tx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
+	return s.submit(&txRequest{ctx: ctx, fn: fn, done: make(chan error, 1)})
+}
+
+// quietTx is tx for writes no cache depends on; see txRequest.quiet.
+func (s *Store) quietTx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
+	return s.submit(&txRequest{ctx: ctx, fn: fn, done: make(chan error, 1), quiet: true})
+}
+
+func (s *Store) submit(req *txRequest) error {
+	ctx := req.ctx
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	req := &txRequest{ctx: ctx, fn: fn, done: make(chan error, 1)}
 	select {
 	case s.txq <- req:
 	case <-ctx.Done():
@@ -142,7 +154,7 @@ func (s *Store) commitBatch(batch []*txRequest) {
 	// Savepoints cost two statements per request: only pay for them when a
 	// failure could otherwise undo someone else's work.
 	shared := len(batch) > 1
-	applied := 0
+	applied, quiet := 0, true
 	for i, req := range batch {
 		if err := req.ctx.Err(); err != nil {
 			results[i] = err
@@ -165,6 +177,7 @@ func (s *Store) commitBatch(batch []*txRequest) {
 			}
 		} else {
 			applied++
+			quiet = quiet && req.quiet
 		}
 		if shared {
 			if _, err := tx.ExecContext(ctx, `RELEASE member`); err != nil {
@@ -178,7 +191,9 @@ func (s *Store) commitBatch(batch []*txRequest) {
 		return
 	}
 	err = tx.Commit()
-	s.bump() // even after a failed commit: whether it landed is unknown
+	if !quiet {
+		s.bump() // even after a failed commit: whether it landed is unknown
+	}
 	if err != nil {
 		for i := range results {
 			if results[i] == nil {
@@ -212,7 +227,7 @@ func (s *Store) abortBatch(tx *sql.Tx, batch []*txRequest, results []error, fail
 func (s *Store) commitBatchInto(batch []*txRequest, results []error) {
 	proxies := make([]*txRequest, len(batch))
 	for i, req := range batch {
-		proxies[i] = &txRequest{ctx: req.ctx, fn: req.fn, done: make(chan error, 1)}
+		proxies[i] = &txRequest{ctx: req.ctx, fn: req.fn, done: make(chan error, 1), quiet: req.quiet}
 	}
 	s.commitBatch(proxies)
 	for i, p := range proxies {

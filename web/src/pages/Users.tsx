@@ -105,14 +105,36 @@ function AccessLevelPicker({ readOnly, onChange }: { readOnly: boolean; onChange
   );
 }
 
-/** Bucket checkboxes; none checked means every bucket, as the server reads an empty list. */
-function BucketPicker({ buckets, selected, onChange }: { buckets: Bucket[]; selected: string[]; onChange: (next: string[]) => void }) {
-  if (buckets.length === 0) {
-    return <div className="text-xs text-faint">No buckets yet: the user will reach every bucket created later.</div>;
-  }
+/** What a user may use on its own: every bucket, or the ones checked (none: no access). */
+interface OwnBuckets {
+  all: boolean;
+  selected: string[];
+}
+
+/** Bucket checkboxes. A user in groups gets its access from them, and cannot have every bucket of its own too. */
+function BucketPicker({ buckets, value, inGroups, onChange }: { buckets: Bucket[]; value: OwnBuckets; inGroups: boolean; onChange: (next: OwnBuckets) => void }) {
+  const all = value.all && !inGroups;
+  const { selected } = value;
   return (
     <>
       <div className="flex flex-wrap gap-2">
+        <label
+          className={cx(
+            "flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs",
+            inGroups ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+            all ? "border-accent bg-accent-soft text-accent-ink" : "border-line text-muted",
+          )}
+        >
+          <input
+            type="checkbox"
+            name="all-buckets"
+            checked={all}
+            disabled={inGroups}
+            onChange={(e) => onChange({ all: e.target.checked, selected: [] })}
+            className="size-3.5 accent-[var(--accent)]"
+          />
+          All buckets
+        </label>
         {buckets.map((b) => (
           <label
             key={b.name}
@@ -127,7 +149,7 @@ function BucketPicker({ buckets, selected, onChange }: { buckets: Bucket[]; sele
               value={b.name}
               checked={selected.includes(b.name)}
               onChange={() =>
-                onChange(selected.includes(b.name) ? selected.filter((x) => x !== b.name) : [...selected, b.name])
+                onChange({ all: false, selected: selected.includes(b.name) ? selected.filter((x) => x !== b.name) : [...selected, b.name] })
               }
               className="size-3.5 accent-[var(--accent)]"
             />
@@ -136,7 +158,13 @@ function BucketPicker({ buckets, selected, onChange }: { buckets: Bucket[]; sele
         ))}
       </div>
       <p className="mt-1.5 text-xs text-muted">
-        {selected.length === 0 ? "None selected: the user can reach every bucket, including future ones." : `Limited to ${selected.length} bucket(s).`}
+        {all
+          ? "The user can reach every bucket, including future ones."
+          : selected.length > 0
+            ? `Limited to ${selected.length} bucket(s).`
+            : inGroups
+              ? "None of its own: it would have no access after leaving its groups."
+              : "None selected: the user has no access to any bucket, except the ones it creates."}
       </p>
     </>
   );
@@ -144,7 +172,8 @@ function BucketPicker({ buckets, selected, onChange }: { buckets: Bucket[]; sele
 
 function accessLabel(u: AccessKey): string {
   const level = u.readOnly ? "read only" : "read & write";
-  return u.buckets.length === 0 ? `${level} · all buckets` : `${level} · ${u.buckets.join(", ")}`;
+  if (!u.allBuckets && u.buckets.length === 0) return "no access";
+  return u.allBuckets ? `${level} · all buckets` : `${level} · ${u.buckets.join(", ")}`;
 }
 
 export function UsersPage() {
@@ -168,7 +197,7 @@ export function UsersPage() {
   const [editName, setEditName] = useState("");
   const [editNameError, setEditNameError] = useState("");
   const [editReadOnly, setEditReadOnly] = useState(false);
-  const [editBuckets, setEditBuckets] = useState<string[]>([]);
+  const [editBuckets, setEditBuckets] = useState<OwnBuckets>({ all: false, selected: [] });
   const [editEnabled, setEditEnabled] = useState(true);
   const [editCanCreate, setEditCanCreate] = useState(false);
   const [editPassword, setEditPassword] = useState("");
@@ -183,7 +212,7 @@ export function UsersPage() {
   const [consolePasswordConfirm, setConsolePasswordConfirm] = useState("");
   const [canCreateBuckets, setCanCreateBuckets] = useState(false);
   const [readOnly, setReadOnly] = useState(false);
-  const [assignedBuckets, setAssignedBuckets] = useState<string[]>([]);
+  const [assignedBuckets, setAssignedBuckets] = useState<OwnBuckets>({ all: true, selected: [] });
   const [buckets, setBuckets] = useState<Bucket[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   const [assignedGroups, setAssignedGroups] = useState<string[]>([]);
@@ -216,7 +245,7 @@ export function UsersPage() {
   function handleClear() {
     setUsername("");
     setReadOnly(false);
-    setAssignedBuckets([]);
+    setAssignedBuckets({ all: true, selected: [] });
     setAssignedGroups([]);
     setConsolePassword("");
     setConsolePasswordConfirm("");
@@ -244,7 +273,8 @@ export function UsersPage() {
       const res = await api.createAccessKey({
         name: trimmedUser,
         readOnly,
-        buckets: assignedBuckets,
+        allBuckets: assignedBuckets.all && assignedGroups.length === 0,
+        buckets: assignedBuckets.selected,
         groups: assignedGroups,
         password: consolePassword || undefined,
         canCreateBuckets,
@@ -304,7 +334,7 @@ export function UsersPage() {
     setEditName(u.name || "");
     setEditNameError("");
     setEditReadOnly(u.readOnly);
-    setEditBuckets(u.buckets);
+    setEditBuckets({ all: u.allBuckets, selected: u.buckets });
     setEditEnabled(u.enabled);
     setEditCanCreate(u.canCreateBuckets);
     setEditPassword("");
@@ -380,7 +410,8 @@ export function UsersPage() {
       await api.updateAccessKey(editingUser.accessKey, {
         name: editName.trim(),
         readOnly: editReadOnly,
-        buckets: editBuckets,
+        allBuckets: editBuckets.all,
+        buckets: editBuckets.selected,
         enabled: editEnabled,
         canCreateBuckets: editCanCreate,
       });
@@ -452,7 +483,7 @@ export function UsersPage() {
               {/* Buckets */}
               <div>
                 <span className="mb-1.5 block text-sm font-medium text-ink">Buckets</span>
-                <BucketPicker buckets={buckets} selected={assignedBuckets} onChange={setAssignedBuckets} />
+                <BucketPicker buckets={buckets} value={assignedBuckets} inGroups={assignedGroups.length > 0} onChange={setAssignedBuckets} />
               </div>
 
               {/* Groups */}
@@ -882,7 +913,7 @@ export function UsersPage() {
 
             <div>
               <label className="mb-1 block text-xs font-medium text-muted">Buckets</label>
-              <BucketPicker buckets={buckets} selected={editBuckets} onChange={setEditBuckets} />
+              <BucketPicker buckets={buckets} value={editBuckets} inGroups={editingUser.groups.length > 0} onChange={setEditBuckets} />
               {editingUser.groups.length > 0 && (
                 <p className="mt-1.5 text-xs text-muted">
                   This user is in groups, so its access comes from them; these settings apply again if it leaves every group.

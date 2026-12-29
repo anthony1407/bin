@@ -46,6 +46,9 @@ type ListOptions struct {
 	// Deleted lists the keys whose latest version is a delete marker instead
 	// of the current objects.
 	Deleted bool
+	// Hide leaves out the keys starting with it, as if they did not exist:
+	// they neither count towards MaxKeys nor end up in NextMarker.
+	Hide string
 }
 
 // ListResult is one page of a listing, in key order.
@@ -111,6 +114,13 @@ func (s *Store) ListObjects(ctx context.Context, bucket string, opts ListOptions
 			if !strings.HasPrefix(o.Key, opts.Prefix) {
 				done = true // sorted: nothing after this can match the prefix
 				break
+			}
+			if opts.Hide != "" && strings.HasPrefix(o.Key, opts.Hide) {
+				if end := opts.Hide + maxRune; o.Key < end {
+					jump = end // skip the rest of them
+					break
+				}
+				continue // beyond the jump target, but hidden as well
 			}
 			if opts.Delimiter != "" {
 				rest := o.Key[len(opts.Prefix):]

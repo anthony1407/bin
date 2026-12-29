@@ -31,10 +31,10 @@ function status(k: AccessKey): { tone: "ok" | "neutral" | "danger"; text: string
 
 // --- policy helpers ---------------------------------------------------------------------
 
-function generatePolicyJson(buckets: string[], readOnly: boolean): string {
+function generatePolicyJson(allBuckets: boolean, buckets: string[], readOnly: boolean): string {
   const actions = readOnly ? ["s3:Get*", "s3:List*"] : ["s3:*"];
   const resources =
-    buckets.length === 0
+    allBuckets
       ? ["arn:aws:s3:::*"]
       : buckets.flatMap((b) => [`arn:aws:s3:::${b}`, `arn:aws:s3:::${b}/*`]);
 
@@ -54,7 +54,7 @@ function generatePolicyJson(buckets: string[], readOnly: boolean): string {
   );
 }
 
-function parsePolicyJson(json: string): { buckets?: string[]; readOnly?: boolean } | null {
+function parsePolicyJson(json: string): { allBuckets: boolean; buckets: string[]; readOnly: boolean } | null {
   try {
     const data = JSON.parse(json);
     const stmts = Array.isArray(data.Statement) ? data.Statement : [data.Statement];
@@ -80,6 +80,7 @@ function parsePolicyJson(json: string): { buckets?: string[]; readOnly?: boolean
       }
     }
     return {
+      allBuckets,
       buckets: allBuckets ? [] : Array.from(bucketSet),
       readOnly: isReadOnly,
     };
@@ -94,17 +95,19 @@ interface Draft {
   name: string;
   description: string;
   expiresAt: string; // YYYY-MM-DD or ""
-  buckets: string[];
+  allBuckets: boolean;
+  buckets: string[]; // without allBuckets; none: no access
   readOnly: boolean;
   enabled: boolean;
   policy: string;
+  inGroups: boolean; // its groups decide its access; it cannot have every bucket of its own
 }
 
 function KeyForm({ draft, setDraft, buckets }: { draft: Draft; setDraft: (d: Draft) => void; buckets: Bucket[] }) {
   const [copiedPolicy, setCopiedPolicy] = useState(false);
   const [showBucketPicker, setShowBucketPicker] = useState(false);
   const isNever = !draft.expiresAt;
-  const all = draft.buckets.length === 0;
+  const all = draft.allBuckets;
 
   const copyPolicy = () => {
     navigator.clipboard.writeText(draft.policy).then(() => {
@@ -120,8 +123,7 @@ function KeyForm({ draft, setDraft, buckets }: { draft: Draft; setDraft: (d: Dra
       setDraft({
         ...draft,
         policy: nextVal,
-        ...(parsed.buckets !== undefined ? { buckets: parsed.buckets } : {}),
-        ...(parsed.readOnly !== undefined ? { readOnly: parsed.readOnly } : {}),
+        ...parsed,
       });
     } else {
       setDraft({ ...draft, policy: nextVal });
@@ -134,17 +136,18 @@ function KeyForm({ draft, setDraft, buckets }: { draft: Draft; setDraft: (d: Dra
       : [...draft.buckets, name];
     setDraft({
       ...draft,
+      allBuckets: false,
       buckets: nextBuckets,
-      policy: generatePolicyJson(nextBuckets, draft.readOnly),
+      policy: generatePolicyJson(false, nextBuckets, draft.readOnly),
     });
   };
 
   const setAllBuckets = (selectAll: boolean) => {
-    const nextBuckets = selectAll ? [] : buckets.slice(0, 1).map((b) => b.name);
     setDraft({
       ...draft,
-      buckets: nextBuckets,
-      policy: generatePolicyJson(nextBuckets, draft.readOnly),
+      allBuckets: selectAll,
+      buckets: [],
+      policy: generatePolicyJson(selectAll, [], draft.readOnly),
     });
   };
 
@@ -159,7 +162,7 @@ function KeyForm({ draft, setDraft, buckets }: { draft: Draft; setDraft: (d: Dra
             onClick={() => setShowBucketPicker((p) => !p)}
             className="flex items-center gap-1 text-xs text-muted hover:text-ink transition-colors"
           >
-            <span>{all ? "All buckets" : `${draft.buckets.length} bucket(s)`}</span>
+            <span>{all ? "All buckets" : draft.buckets.length === 0 ? "No buckets" : `${draft.buckets.length} bucket(s)`}</span>
             {showBucketPicker ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           </button>
         </div>
@@ -173,10 +176,11 @@ function KeyForm({ draft, setDraft, buckets }: { draft: Draft; setDraft: (d: Dra
                   type="checkbox"
                   name="all-buckets"
                   checked={all}
+                  disabled={draft.inGroups}
                   onChange={(e) => setAllBuckets(e.target.checked)}
                   className="size-4 accent-[var(--accent)]"
                 />
-                All buckets (full access)
+                All buckets, future ones included
               </label>
               <label className="flex items-center gap-2 font-medium">
                 <input
@@ -188,7 +192,7 @@ function KeyForm({ draft, setDraft, buckets }: { draft: Draft; setDraft: (d: Dra
                     setDraft({
                       ...draft,
                       readOnly: ro,
-                      policy: generatePolicyJson(draft.buckets, ro),
+                      policy: generatePolicyJson(draft.allBuckets, draft.buckets, ro),
                     });
                   }}
                   className="size-4 accent-[var(--accent)]"
@@ -213,6 +217,14 @@ function KeyForm({ draft, setDraft, buckets }: { draft: Draft; setDraft: (d: Dra
               </div>
             )}
           </div>
+        )}
+
+        {!all && draft.buckets.length === 0 && (
+          <p className="mb-2 text-xs text-warn">
+            {draft.inGroups
+              ? "The key's access comes from its groups. If it leaves them, it will have none until you choose buckets here."
+              : "The key will have no access until you choose its buckets."}
+          </p>
         )}
 
         {/* Monaco Editor Container */}
@@ -375,10 +387,12 @@ const emptyDraft: Draft = {
   name: "",
   description: "",
   expiresAt: "",
+  allBuckets: true,
   buckets: [],
   readOnly: false,
   enabled: true,
-  policy: generatePolicyJson([], false),
+  policy: generatePolicyJson(true, [], false),
+  inGroups: false,
 };
 
 export function AccessKeysPage() {
@@ -413,10 +427,12 @@ export function AccessKeysPage() {
       name: k.name,
       description: "",
       expiresAt: k.expiresAt ? k.expiresAt.slice(0, 10) : "",
+      allBuckets: k.allBuckets,
       buckets: k.buckets,
       readOnly: k.readOnly,
       enabled: k.enabled,
-      policy: generatePolicyJson(k.buckets, k.readOnly),
+      policy: generatePolicyJson(k.allBuckets, k.buckets, k.readOnly),
+      inGroups: k.groups.length > 0,
     });
     setCreated(null);
     setFormOpen(true);
@@ -431,6 +447,7 @@ export function AccessKeysPage() {
         await api.updateAccessKey(editing.accessKey, {
           name: draft.name,
           enabled: draft.enabled,
+          allBuckets: draft.allBuckets,
           buckets: draft.buckets,
           readOnly: draft.readOnly,
           ...(expiresAt ? { expiresAt } : { noExpiry: true }),
@@ -438,7 +455,7 @@ export function AccessKeysPage() {
         setFormOpen(false);
         toast("ok", "Access key updated.");
       } else {
-        setCreated(await api.createAccessKey({ name: draft.name, expiresAt, buckets: draft.buckets, readOnly: draft.readOnly }));
+        setCreated(await api.createAccessKey({ name: draft.name, expiresAt, allBuckets: draft.allBuckets, buckets: draft.buckets, readOnly: draft.readOnly }));
       }
       load();
     } catch (e) {
@@ -535,8 +552,10 @@ export function AccessKeysPage() {
                               group: {g}
                             </span>
                           ))
-                        ) : k.buckets.length === 0 ? (
+                        ) : k.allBuckets ? (
                           <span className="text-xs">All buckets</span>
+                        ) : k.buckets.length === 0 ? (
+                          <span className="text-xs text-warn">No access</span>
                         ) : (
                           k.buckets.map((b) => (
                             <span key={b} className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px]">

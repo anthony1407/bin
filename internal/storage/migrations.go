@@ -364,6 +364,37 @@ var migrations = []string{
 		finished_at INTEGER NOT NULL DEFAULT 0
 	) WITHOUT ROWID;
 	CREATE INDEX transfer_jobs_kind ON transfer_jobs (kind, started_at);`,
+
+	// 21: scopes say "all": true to reach every bucket. Until now an empty
+	// scope meant that, so a key that lost its last group (whose own scope had
+	// never been set) got full access. Groups, and keys in no group, keep the
+	// access they had. Keys in a group get none of their own beyond the
+	// buckets they name; neither do the disabled keys an import left for the
+	// administrator to put in a group, which it named after their user.
+	`UPDATE groups SET scope = CASE WHEN json_valid(scope) THEN json_set(scope, '$.all', json('true')) ELSE '{"all":true}' END
+		WHERE CASE WHEN json_valid(scope) THEN coalesce(json_array_length(scope, '$.buckets'), 0) = 0 ELSE scope = '' END;
+	UPDATE access_keys SET scope = CASE WHEN json_valid(scope) THEN json_set(scope, '$.all', json('true')) ELSE '{"all":true}' END
+		WHERE CASE WHEN json_valid(scope) THEN coalesce(json_array_length(scope, '$.buckets'), 0) = 0 ELSE scope = '' END
+		AND NOT EXISTS (SELECT 1 FROM group_members m WHERE m.access_key = access_keys.access_key)
+		AND NOT (enabled = 0 AND internal = 0 AND (name = access_key OR name LIKE 'Access key of %'));`,
+
+	// 22: bytes of the parts of unfinished multipart uploads, kept by
+	// triggers like used_bytes (7), so that quotas count them. Deleting an
+	// upload deletes its parts first, while its bucket can still be found.
+	`ALTER TABLE buckets ADD COLUMN pending_bytes INTEGER NOT NULL DEFAULT 0;
+	UPDATE buckets SET pending_bytes = (SELECT coalesce(sum(p.size), 0)
+		FROM upload_parts p JOIN uploads u ON u.id = p.upload_id WHERE u.bucket_id = buckets.id);
+	CREATE TRIGGER upload_parts_pending_insert AFTER INSERT ON upload_parts BEGIN
+		UPDATE buckets SET pending_bytes = pending_bytes + NEW.size
+		WHERE id = (SELECT bucket_id FROM uploads WHERE id = NEW.upload_id);
+	END;
+	CREATE TRIGGER upload_parts_pending_delete AFTER DELETE ON upload_parts BEGIN
+		UPDATE buckets SET pending_bytes = pending_bytes - OLD.size
+		WHERE id = (SELECT bucket_id FROM uploads WHERE id = OLD.upload_id);
+	END;
+	CREATE TRIGGER uploads_pending_delete BEFORE DELETE ON uploads BEGIN
+		DELETE FROM upload_parts WHERE upload_id = OLD.id;
+	END;`,
 }
 
 // migrate brings the schema to the latest version, tracked in user_version.

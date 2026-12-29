@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -75,6 +76,75 @@ func TestSessionsAndSettings(t *testing.T) {
 	}
 }
 
+func pendingBytes(t *testing.T, s *Store, bucket string) (n int64) {
+	t.Helper()
+	if err := s.read.QueryRow(`SELECT pending_bytes FROM buckets WHERE name = ?`, bucket).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Writes stop before the disk is full, while deleting still works.
+func TestDiskReserve(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, t.TempDir())
+	mustCreate(t, s, "disk")
+	total, free := uint64(1<<40), uint64(diskReserve+10)
+	s.diskSpace = func(string) (uint64, uint64, error) { return total, free, nil }
+	write := func(size int) error {
+		_, err := s.PutObject(ctx, "disk", "k", strings.NewReader(strings.Repeat("x", size)), int64(size), PutOptions{})
+		return err
+	}
+	if err := write(10); err != nil {
+		t.Errorf("within the free space: %v", err)
+	}
+	if err := write(11); !errors.Is(err, ErrDiskFull) {
+		t.Errorf("into the reserve: %v", err)
+	}
+	u, _ := s.CreateUpload(ctx, "disk", "big", UploadOptions{})
+	if _, err := s.PutPart(ctx, "disk", "big", u.ID, 1, strings.NewReader("12345678901"), 11, PartOptions{}); !errors.Is(err, ErrDiskFull) {
+		t.Errorf("part into the reserve: %v", err)
+	}
+	total, free = 1000, 60 // a small disk keeps 5%
+	if err := write(10); err != nil {
+		t.Errorf("small disk: %v", err)
+	}
+	if err := write(11); !errors.Is(err, ErrDiskFull) {
+		t.Errorf("small disk, into the reserve: %v", err)
+	}
+	free = 0
+	if err := s.DeleteObject(ctx, "disk", "k"); err != nil {
+		t.Errorf("deleting with a full disk: %v", err)
+	}
+	s.diskSpace = func(string) (uint64, uint64, error) { return 0, 0, errors.New("unknown") }
+	if err := write(10); err != nil {
+		t.Errorf("free space unknown: %v", err)
+	}
+}
+
+func TestDeleteAdminSessions(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, t.TempDir())
+	s.CreateAccessKey(ctx, AccessKey{AccessKey: "ldap:key", Enabled: true})
+	for hash, user := range map[string]string{"root": "root", "ana": "ldap:ana", "luis": "ldap:luis", "eva": "openid:eva", "key": "ldap:key"} {
+		sess := Session{TokenHash: hash, User: user, Expires: time.Now().Add(time.Hour)}
+		if hash == "key" { // a user's session is never an administrator's, whatever its name
+			sess.AccessKey = user
+		}
+		if err := s.CreateSession(ctx, sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.DeleteAdminSessions(ctx, "ldap:", "luis"); err != nil {
+		t.Fatal(err)
+	}
+	for hash, want := range map[string]bool{"root": true, "ana": false, "luis": true, "eva": true, "key": true} {
+		if _, err := s.GetSession(ctx, hash); (err == nil) != want {
+			t.Errorf("%s: %v, want alive=%v", hash, err, want)
+		}
+	}
+}
+
 func TestQuota(t *testing.T) {
 	ctx := context.Background()
 	s := openTest(t, t.TempDir())
@@ -91,11 +161,50 @@ func TestQuota(t *testing.T) {
 	if b, _ := s.GetBucket(ctx, "quota"); b.QuotaBytes != 100 {
 		t.Errorf("quota = %d", b.QuotaBytes)
 	}
-	// Multipart completion is checked too.
+	// Parts are checked as they arrive, against what other uploads hold too.
 	u, _ := s.CreateUpload(ctx, "quota", "big", UploadOptions{})
+	part := func(id string, n, size int) error {
+		_, err := s.PutPart(ctx, "quota", "big", id, n, bytes.NewReader(randomBytes(30, size)), int64(size), PartOptions{})
+		return err
+	}
+	if err := part(u.ID, 1, 20); !errors.Is(err, ErrQuotaExceeded) {
+		t.Errorf("part over quota: %v", err)
+	}
+	if err := part(u.ID, 1, 8); err != nil {
+		t.Errorf("part within quota: %v", err)
+	}
+	if err := part(u.ID, 1, 10); err != nil {
+		t.Errorf("replacing a part only counts the difference: %v", err)
+	}
+	u2, _ := s.CreateUpload(ctx, "quota", "big", UploadOptions{})
+	if err := part(u2.ID, 1, 1); !errors.Is(err, ErrQuotaExceeded) {
+		t.Errorf("a second upload ignores the first one's parts: %v", err)
+	}
+	if _, err := s.PutObject(ctx, "quota", "c", strings.NewReader("c"), 1, PutOptions{}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Errorf("objects ignore unfinished parts: %v", err)
+	}
+	s.AbortUpload(ctx, "quota", "big", u.ID)
+	if err := part(u2.ID, 1, 10); err != nil {
+		t.Errorf("an aborted upload still counts: %v", err)
+	}
+	// Completing does not count the parts twice.
+	_, parts, _, _ := s.ListParts(ctx, "quota", "big", u2.ID, 0, 10)
+	if _, err := s.CompleteUpload(ctx, "quota", "big", u2.ID, CompleteOptions{Parts: []CompletePart{{Number: 1, ETag: parts[0].ETag}}, ObjectSize: -1}); err != nil {
+		t.Errorf("completing at exactly the quota: %v", err)
+	}
+	if n := pendingBytes(t, s, "quota"); n != 0 {
+		t.Errorf("%d bytes still pending", n)
+	}
+	// Completion is checked too: the quota may have been lowered meanwhile.
+	s.SetBucketQuota(ctx, "quota", 0)
+	u, _ = s.CreateUpload(ctx, "quota", "big", UploadOptions{})
 	p := putPart(t, s, "quota", "big", u.ID, 1, randomBytes(30, 20))
+	s.SetBucketQuota(ctx, "quota", 100)
 	if _, err := s.CompleteUpload(ctx, "quota", "big", u.ID, CompleteOptions{Parts: []CompletePart{{Number: 1, ETag: p.ETag}}, ObjectSize: -1}); !errors.Is(err, ErrQuotaExceeded) {
 		t.Errorf("multipart over quota: %v", err)
+	}
+	if n := pendingBytes(t, s, "quota"); n != 20 {
+		t.Errorf("a refused completion left %d bytes pending, want 20", n)
 	}
 	s.SetBucketQuota(ctx, "quota", 0)
 	put(t, s, "quota", "b", strings.Repeat("y", 500), PutOptions{})

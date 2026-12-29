@@ -154,7 +154,8 @@ func TestListMatchesReference(t *testing.T) {
 	s := openTest(t, t.TempDir())
 	mustCreate(t, s, "fuzz")
 	rng := rand.New(rand.NewPCG(1, 2))
-	alphabet := []string{"a", "b", "/", "|", "é", "-", maxRune}
+	// The last one starts the keys that Hide leaves out below.
+	alphabet := []string{"a", "b", "/", "|", "é", "-", maxRune, "a/"}
 	set := map[string]bool{}
 	for len(set) < 400 {
 		var b strings.Builder
@@ -169,18 +170,33 @@ func TestListMatchesReference(t *testing.T) {
 	}
 	sort.Strings(keys)
 	putKeys(t, s, "fuzz", keys...)
+	var visible []string
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "a/") {
+			visible = append(visible, k)
+		}
+	}
+	if len(visible) == len(keys) {
+		t.Fatal("nothing to hide")
+	}
 
 	prefixes := []string{"", "a", "a/", "b/a", "é", "|", "a" + maxRune}
 	delims := []string{"", "/", "|", "a/", "é", maxRune}
 	for _, prefix := range prefixes {
 		for _, delim := range delims {
 			want := naiveList(keys, prefix, delim)
-			for _, max := range []int{1, 2, 7, 1000} {
-				name := fmt.Sprintf("prefix=%q delim=%q max=%d", prefix, delim, max)
+			wantHidden := naiveList(visible, prefix, delim)
+			for _, max := range []int{1, 2, 7, 1000, -1, -7} {
+				// Negative: the same page size, hiding what is under "a/".
+				want, hide := want, ""
+				if max < 0 {
+					want, hide, max = wantHidden, "a/", -max
+				}
+				name := fmt.Sprintf("prefix=%q delim=%q max=%d hide=%q", prefix, delim, max, hide)
 				var got []string
 				after := ""
 				for page := 0; ; page++ {
-					r, err := s.ListObjects(ctx, "fuzz", ListOptions{Prefix: prefix, Delimiter: delim, After: after, MaxKeys: max})
+					r, err := s.ListObjects(ctx, "fuzz", ListOptions{Prefix: prefix, Delimiter: delim, After: after, MaxKeys: max, Hide: hide})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -194,6 +210,9 @@ func TestListMatchesReference(t *testing.T) {
 					}
 					if r.NextMarker == "" || page > len(keys) {
 						t.Fatalf("%s: truncated page without a usable marker", name)
+					}
+					if hide != "" && strings.HasPrefix(r.NextMarker, hide) {
+						t.Fatalf("%s: the marker shows %q", name, r.NextMarker)
 					}
 					after = r.NextMarker
 				}

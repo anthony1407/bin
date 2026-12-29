@@ -41,15 +41,20 @@ var (
 	ErrIncompleteBody    = errors.New("incomplete body")
 	// ErrCorrupt means stored data no longer matches its SHA-256.
 	ErrCorrupt = errors.New("stored data is corrupt")
+	// ErrDiskFull means a write was refused to keep some disk space free.
+	ErrDiskFull = errors.New("not enough free disk space")
 )
 
 // Store is an open data directory.
 type Store struct {
-	dir    string
-	lock   *os.File
-	write  *sql.DB // single connection: SQLite allows one writer at a time
-	read   *sql.DB
-	now    func() time.Time
+	dir   string
+	lock  *os.File
+	write *sql.DB // single connection: SQLite allows one writer at a time
+	read  *sql.DB
+	now   func() time.Time
+	// diskSpace is DiskSpace, replaced by tests.
+	diskSpace func(dir string) (total, free uint64, err error)
+
 	stopGC context.CancelFunc
 
 	mu       sync.Mutex
@@ -97,7 +102,7 @@ func Open(dir string, log *slog.Logger) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		dir: dir, lock: lock, now: time.Now,
+		dir: dir, lock: lock, now: time.Now, diskSpace: DiskSpace,
 		inUse:    map[string]int{},
 		deferred: map[string]bool{},
 		objects:  NewEpochCache[objectCacheKey, ObjectInfo](64 << 10),

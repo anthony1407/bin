@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -224,7 +226,7 @@ func (k *Keyring) RotateShareKey(ctx context.Context) (accessKey, secretKey stri
 		Name:      "share links",
 		Enabled:   true,
 		Internal:  true,
-		Scope:     Scope{ReadOnly: true}.String(),
+		Scope:     Scope{All: true, ReadOnly: true}.String(),
 	})
 	if err != nil {
 		return "", "", err
@@ -234,7 +236,33 @@ func (k *Keyring) RotateShareKey(ctx context.Context) (accessKey, secretKey stri
 
 // --- master key check ---------------------------------------------------------------
 
-const masterCheckSetting = "master_key_check"
+const (
+	masterCheckSetting = "master_key_check"
+	rootCheckSetting   = "root_credentials_check"
+)
+
+// CheckRootCredentials ends every administrator's console session when root's
+// credentials are not the ones of the last run: whoever signed in with the old
+// secret must not keep access after it was changed. Sessions of users, who
+// have their own passwords, go on. It reports whether sessions were ended.
+func CheckRootCredentials(ctx context.Context, store *storage.Store, k *Keyring) (bool, error) {
+	// A digest, encrypted: it neither reveals the secret nor lets it be guessed.
+	sum := sha256.Sum256([]byte(k.RootAccessKey + "\x00" + k.RootSecretKey))
+	current := hex.EncodeToString(sum[:])
+	stored, ok, err := store.Setting(ctx, rootCheckSetting)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		if last, err := k.Box.Decrypt(stored); err == nil && last == current {
+			return false, nil
+		}
+		if err := store.DeleteAdminSessions(ctx, "", ""); err != nil {
+			return false, err
+		}
+	}
+	return ok, store.SetSetting(ctx, rootCheckSetting, k.Box.Encrypt(current))
+}
 
 // CheckMasterKey makes sure box can decrypt what earlier runs encrypted. On
 // first use it stores a check value; afterwards a different master key is

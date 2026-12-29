@@ -43,7 +43,7 @@ func (h *Handler) info(w http.ResponseWriter, r *http.Request) {
 		bytes += u.Bytes
 	}
 	disk := map[string]any{}
-	if total, free, err := diskSpace(h.opts.DataDir); err == nil {
+	if total, free, err := storage.DiskSpace(h.opts.DataDir); err == nil {
 		disk["total"], disk["free"] = total, free
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

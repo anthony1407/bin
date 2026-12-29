@@ -28,7 +28,7 @@ type AccessKey struct {
 	Created   time.Time
 	Expires   time.Time // zero: never
 	LastUsed  time.Time // zero: never
-	Scope     string    // opaque to storage
+	Scope     string    // JSON, interpreted by package auth (see also joinGroup)
 	// PasswordHash lets the key's user sign in to the console (argon2id, PHC
 	// string, opaque to storage); "": no console sign-in.
 	PasswordHash     string
@@ -236,9 +236,12 @@ func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
 	return err
 }
 
-// DeleteSessions ends every session (e.g. after the root secret changes).
-func (s *Store) DeleteSessions(ctx context.Context) error {
-	_, err := s.exec(ctx, `DELETE FROM sessions`)
+// DeleteAdminSessions ends the administrators' sessions (not the ones of
+// access keys' users) whose user name starts with userPrefix, "" being all,
+// except the one with keepTokenHash.
+func (s *Store) DeleteAdminSessions(ctx context.Context, userPrefix, keepTokenHash string) error {
+	_, err := s.exec(ctx, `DELETE FROM sessions
+		WHERE access_key = '' AND substr(user, 1, length(?1)) = ?1 AND token_hash != ?2`, userPrefix, keepTokenHash)
 	return err
 }
 
@@ -328,10 +331,11 @@ func (s *Store) BucketUsage(ctx context.Context) (map[string]Usage, error) {
 }
 
 // checkQuota fails with ErrQuotaExceeded if adding grow bytes (net of what
-// the write replaces) would take the bucket over its quota.
+// the write replaces) would take the bucket over its quota. The parts of
+// unfinished multipart uploads count too: they take disk space like objects.
 func checkQuota(ctx context.Context, q rowsQuerier, bucketID, grow int64) error {
 	var quota, used int64
-	if err := q.QueryRowContext(ctx, `SELECT quota_bytes, used_bytes FROM buckets WHERE id = ?`, bucketID).Scan(&quota, &used); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT quota_bytes, used_bytes + pending_bytes FROM buckets WHERE id = ?`, bucketID).Scan(&quota, &used); err != nil {
 		return err
 	}
 	if quota <= 0 || grow <= 0 {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 
 	"bin/internal/checksum"
 )
@@ -35,6 +36,22 @@ func (s *Store) blobPath(id string) string {
 	return filepath.Join(s.dir, "blobs", id[0:2], id[2:4], id)
 }
 
+// checkDisk fails with ErrDiskFull when size more bytes (-1: unknown) would
+// leave the disk with less than the reserve: 256 MiB, or 5% of a small disk.
+// With a full disk not even deleting would work, as it writes metadata.
+func (s *Store) checkDisk(size int64) error {
+	total, free, err := s.diskSpace(s.dir)
+	if err != nil {
+		return nil // cannot tell: the write itself will
+	}
+	if free < min(diskReserve, total/20)+uint64(max(size, 0)) {
+		return ErrDiskFull
+	}
+	return nil
+}
+
+const diskReserve = 256 << 20
+
 // writeBlob streams r into a new blob and makes it durable:
 //
 //  1. write to .bin/tmp/<id> while hashing (MD5, SHA-256, requested checksums)
@@ -46,6 +63,9 @@ func (s *Store) blobPath(id string) string {
 // file is removed. The returned blob is not referenced by metadata yet: the
 // caller commits it, or deletes it with removeBlob.
 func (s *Store) writeBlob(r io.Reader, size int64, algs []checksum.Algorithm) (id string, n int64, sums blobSums, err error) {
+	if err := s.checkDisk(size); err != nil {
+		return "", 0, sums, err
+	}
 	id = newBlobID()
 	tmp := filepath.Join(s.dir, ".bin", "tmp", id)
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
@@ -56,6 +76,9 @@ func (s *Store) writeBlob(r io.Reader, size int64, algs []checksum.Algorithm) (i
 		if err != nil {
 			f.Close()
 			os.Remove(tmp)
+			if errors.Is(err, syscall.ENOSPC) {
+				err = ErrDiskFull // other uploads took the space meanwhile
+			}
 		}
 	}()
 

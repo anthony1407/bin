@@ -75,24 +75,29 @@ func (h *Handler) moveObject(ctx context.Context, bucket, from, to string) error
 type trashRequest struct {
 	Keys     []string `json:"keys"`
 	Prefixes []string `json:"prefixes"` // folders, moved with everything inside
+	// Replace lets a restore replace files that took the place of the trashed ones.
+	Replace bool `json:"replace"`
 }
 
 // trashObjects moves objects and folders to the bucket's trash.
 func (h *Handler) trashObjects(w http.ResponseWriter, r *http.Request) {
-	h.moveTrash(w, r, func(key string) (string, bool) {
+	h.moveTrash(w, r, false, func(key string) (string, bool) {
 		return trashPrefix + key, key != "" && !strings.HasPrefix(key, trashPrefix)
 	}, "Items already in the trash are deleted for good, not trashed again.")
 }
 
 // restoreObjects moves objects and folders out of the trash, back to where
-// they were deleted from. A newer object at that path is replaced.
+// they were deleted from. When newer files are in their place, it answers 409
+// with them and moves nothing, unless the request says to replace them.
 func (h *Handler) restoreObjects(w http.ResponseWriter, r *http.Request) {
-	h.moveTrash(w, r, func(key string) (string, bool) {
+	h.moveTrash(w, r, true, func(key string) (string, bool) {
 		return strings.TrimPrefix(key, trashPrefix), strings.HasPrefix(key, trashPrefix) && key != trashPrefix
 	}, "Only items in the trash can be restored.")
 }
 
-func (h *Handler) moveTrash(w http.ResponseWriter, r *http.Request, target func(string) (string, bool), invalid string) {
+// moveTrash moves what the request names to where target says. With warn, it
+// does not replace existing files unless asked to.
+func (h *Handler) moveTrash(w http.ResponseWriter, r *http.Request, warn bool, target func(string) (string, bool), invalid string) {
 	var in trashRequest
 	if !readJSON(w, r, &in) {
 		return
@@ -113,6 +118,23 @@ func (h *Handler) moveTrash(w http.ResponseWriter, r *http.Request, target func(
 	for _, k := range keys {
 		to, _ := target(k)
 		moves = append(moves, storage.Rename{From: k, To: to})
+	}
+	if warn && !in.Replace {
+		targets := make([]string, 0, len(moves))
+		for _, m := range moves {
+			if !strings.HasSuffix(m.To, "/") { // folder markers are empty: nothing to lose
+				targets = append(targets, m.To)
+			}
+		}
+		taken, err := h.opts.Store.ExistingKeys(r.Context(), bucket, targets, maxConflicts+1)
+		if err != nil {
+			h.storageError(w, r, err)
+			return
+		}
+		if len(taken) > 0 {
+			writeTransferConflict(w, taken)
+			return
+		}
 	}
 	moved, err := h.relocate(r.Context(), bucket, moves)
 	server.Annotate(r.Context(), slog.Int("moved", moved))

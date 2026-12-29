@@ -317,7 +317,8 @@ export function GroupsPage() {
               emptyText="No access keys match"
             />
             <p className="mt-1.5 text-xs text-muted">
-              Members stop using their own bucket list and read-only setting while they belong to a group.
+              While they belong to a group, members get their access from it and not from their own bucket list. A key that could use every bucket on
+              its own loses that for good when it joins.
             </p>
           </div>
         </form>
@@ -337,8 +338,8 @@ export function GroupsPage() {
         }
       >
         <p className="text-sm">
-          Delete <span className="font-mono font-semibold">{deleting?.name}</span>? Its {deleting?.members.length ?? 0} member key(s) go back to
-          their own permissions.
+          Delete <span className="font-mono font-semibold">{deleting?.name}</span>? Its {deleting?.members.length ?? 0} member key(s) keep only what
+          their other groups give them or, without other groups, the buckets chosen for each key. Those with none are left without access.
         </p>
       </Modal>
     </>

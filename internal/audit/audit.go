@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"bin/internal/storage"
 )
@@ -39,6 +40,19 @@ const (
 	pruneInterval = time.Hour
 )
 
+// Refused requests of callers nobody identified are recorded one by one only
+// up to these limits per minute; the rest are counted and summed up in one
+// entry (see endWindow). Anyone can send them, so they must not be able to
+// fill the disk with the log or bury what matters in it.
+const (
+	refusedWindow    = time.Minute
+	refusedPerRemote = 60
+	refusedTotal     = 600
+)
+
+// RefusedAction is the action of the entry that sums up refused requests.
+const RefusedAction = "RefusedRequests"
+
 // Recorder queues entries and writes them in batches. A nil *Recorder
 // records nothing, so handlers can run without one (e.g. in tests).
 type Recorder struct {
@@ -51,6 +65,9 @@ type Recorder struct {
 
 	mu      sync.Mutex
 	dropped int64
+	refused map[string]int // refused requests recorded in this window, by remote
+	total   int            // and in all
+	skipped map[string]int // refused requests not recorded in this window, by source
 
 	// The downloads setting, read once per store epoch (any write may have
 	// changed it) instead of on every download.
@@ -88,6 +105,9 @@ func New(store *storage.Store, log *slog.Logger) *Recorder {
 		flush: make(chan chan struct{}),
 		stop:  cancel,
 		done:  make(chan struct{}),
+
+		refused: map[string]int{},
+		skipped: map[string]int{},
 	}
 	go r.run(ctx)
 	return r
@@ -102,6 +122,7 @@ func (r *Recorder) Record(e storage.AuditEntry) {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
+	clipEntry(&e)
 	select {
 	case r.queue <- e:
 	default:
@@ -109,6 +130,73 @@ func (r *Recorder) Record(e storage.AuditEntry) {
 		r.dropped++
 		r.mu.Unlock()
 	}
+}
+
+// RecordUnidentified queues the entry of a request whose sender is not
+// known: unsigned, with a wrong signature, or not signed in. Refused ones are
+// limited; see refusedWindow.
+func (r *Recorder) RecordUnidentified(e storage.AuditEntry) {
+	if r == nil {
+		return
+	}
+	if e.Status >= 400 {
+		r.mu.Lock()
+		skip := r.total >= refusedTotal || r.refused[e.Remote] >= refusedPerRemote
+		if skip {
+			r.skipped[e.Source]++
+		} else {
+			r.total++
+			r.refused[e.Remote]++
+		}
+		r.mu.Unlock()
+		if skip {
+			return
+		}
+	}
+	r.Record(e)
+}
+
+// endWindow starts counting refused requests anew, and records how many were
+// left out of the log.
+func (r *Recorder) endWindow() {
+	r.mu.Lock()
+	skipped := r.skipped
+	r.refused, r.total, r.skipped = map[string]int{}, 0, map[string]int{}
+	r.mu.Unlock()
+	for source, n := range skipped {
+		r.write(storage.AuditEntry{
+			At: time.Now(), Source: source, Actor: Anonymous, Action: RefusedAction, Status: 403,
+			Resource: strconv.Itoa(n) + " more refused requests were not recorded one by one",
+		})
+		r.log.Warn("too many refused requests to record one by one", "source", source, "not_recorded", n)
+	}
+}
+
+// clipEntry bounds the texts of an entry: most come from the request, whose
+// sender could otherwise store up to a header's worth of them each time.
+func clipEntry(e *storage.AuditEntry) {
+	for _, f := range []struct {
+		s   *string
+		max int
+	}{
+		{&e.Actor, 256}, {&e.Action, 64}, {&e.Bucket, 255}, {&e.Resource, 2560}, // two keys and their buckets
+		{&e.Error, 128}, {&e.Remote, 64}, {&e.RequestID, 128},
+	} {
+		*f.s = clip(*f.s, f.max)
+	}
+}
+
+// clip shortens s to at most max bytes, without splitting a character.
+func clip(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	const mark = "…"
+	n := max - len(mark)
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + mark
 }
 
 // Flush waits until every entry queued so far is stored.
@@ -137,6 +225,8 @@ func (r *Recorder) run(ctx context.Context) {
 	defer close(r.done)
 	prune := time.NewTicker(pruneInterval)
 	defer prune.Stop()
+	window := time.NewTicker(refusedWindow)
+	defer window.Stop()
 	r.prune()
 	for {
 		select {
@@ -147,8 +237,11 @@ func (r *Recorder) run(ctx context.Context) {
 			close(ack)
 		case <-prune.C:
 			r.prune()
+		case <-window.C:
+			r.endWindow()
 		case <-ctx.Done():
 			r.drain()
+			r.endWindow()
 			return
 		}
 	}

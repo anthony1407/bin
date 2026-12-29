@@ -36,12 +36,13 @@ type AuditFilter struct {
 
 const auditColumns = `id, at, source, actor, action, bucket, resource, status, error, remote, request_id, size`
 
-// AddAudit stores entries in one transaction.
+// AddAudit stores entries in one transaction. It leaves the read caches alone:
+// otherwise every recorded request, refused ones included, would empty them.
 func (s *Store) AddAudit(ctx context.Context, entries ...AuditEntry) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	return s.quietTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		stmt, err := tx.PrepareContext(ctx, `INSERT INTO audit_log (at, source, actor, action, bucket, resource, status, error, remote, request_id, size)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		if err != nil {
@@ -144,7 +145,7 @@ func (s *Store) AuditTotals(ctx context.Context, actor string) (ActorTotals, err
 
 // PruneAudit deletes the entries recorded before cutoff and returns how many.
 func (s *Store) PruneAudit(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.exec(ctx, `DELETE FROM audit_log WHERE at < ?`, cutoff.UnixNano())
+	res, err := s.write.ExecContext(ctx, `DELETE FROM audit_log WHERE at < ?`, cutoff.UnixNano())
 	if err != nil {
 		return 0, err
 	}

@@ -72,7 +72,7 @@ func (h *Handler) createGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	g := storage.Group{
 		Name: in.Name, Description: in.Description, Enabled: true,
-		Scope:   auth.Scope{Buckets: in.Buckets, ReadOnly: in.ReadOnly}.String(),
+		Scope:   auth.Scope{All: len(in.Buckets) == 0, Buckets: in.Buckets, ReadOnly: in.ReadOnly}.String(),
 		Members: in.Members,
 	}
 	if err := h.opts.Store.CreateGroup(r.Context(), g); err != nil {
@@ -115,7 +115,7 @@ func (h *Handler) updateGroup(w http.ResponseWriter, r *http.Request) {
 			g.Enabled = *in.Enabled
 		}
 		if in.Buckets != nil {
-			scope.Buckets = *in.Buckets
+			scope.All, scope.Buckets = len(*in.Buckets) == 0, *in.Buckets
 		}
 		if in.ReadOnly != nil {
 			scope.ReadOnly = *in.ReadOnly

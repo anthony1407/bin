@@ -184,3 +184,26 @@ func TestWritesAfterCloseFail(t *testing.T) {
 		t.Fatalf("write after Close: %v, want ErrClosed", err)
 	}
 }
+
+// Recording requests in the audit log must not empty the read caches, also
+// when the entries share their commit; any other write must.
+func TestAuditKeepsCaches(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, t.TempDir())
+	before := s.Epoch()
+	if err := s.AddAudit(ctx, AuditEntry{Action: "GetObject", Status: 403}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.PruneAudit(ctx, s.now().Add(1e9)); err != nil || n != 1 {
+		t.Fatalf("prune: %d %v", n, err)
+	}
+	if s.Epoch() != before {
+		t.Error("the audit log emptied the caches")
+	}
+	quiet, loud := request(ctx, setting("q", nil)), request(ctx, setting("l", nil))
+	quiet.quiet = true
+	s.commitBatch([]*txRequest{quiet, loud})
+	if s.Epoch() == before {
+		t.Error("a write that shared its commit with the log did not empty the caches")
+	}
+}

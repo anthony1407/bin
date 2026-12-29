@@ -263,13 +263,19 @@ func openKeyring(log *slog.Logger, cfg *config.Config, store *storage.Store) (*a
 	if err := auth.CheckMasterKey(context.Background(), store, box); err != nil {
 		return nil, err
 	}
-	return &auth.Keyring{
+	keys := &auth.Keyring{
 		RootAccessKey: cfg.RootAccessKey,
 		RootSecretKey: cfg.RootSecretKey,
 		Store:         store,
 		Box:           box,
 		Log:           log,
-	}, nil
+	}
+	if changed, err := auth.CheckRootCredentials(context.Background(), store, keys); err != nil {
+		return nil, err
+	} else if changed {
+		log.Info("root credentials changed; administrators must sign in to the console again")
+	}
+	return keys, nil
 }
 
 // stopOnSignal cancels the server on SIGINT/SIGTERM, recording which signal

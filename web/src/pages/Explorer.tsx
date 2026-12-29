@@ -1037,6 +1037,27 @@ interface DiffFile {
 
 const shortVersion = (id: string) => (id === "null" ? "null" : id.slice(0, 8));
 
+/** Lists the files a transfer or a restore would replace. */
+function ConflictAlert({ conflict, where, bucket }: { conflict: TransferConflict; where: string; bucket: string }) {
+  const n = conflict.conflicts.length;
+  return (
+    <div role="alert" className="rounded-md border border-danger/30 bg-danger-soft p-3 text-xs">
+      <p className="font-semibold text-danger">
+        {conflict.more ? "More than " : ""}
+        {count(n)} file{n === 1 ? "" : "s"} already exist{n === 1 ? "s" : ""} {where} and will be replaced.
+      </p>
+      <ul className="mt-2 max-h-32 space-y-0.5 overflow-y-auto font-mono text-ink">
+        {conflict.conflicts.map((k) => (
+          <li key={k} className="break-all">
+            {k}
+          </li>
+        ))}
+      </ul>
+      <p className="mt-2 text-muted">Replaced files do not go to the Trash. They can only be recovered if {bucket} has versioning on.</p>
+    </div>
+  );
+}
+
 /** The history of one object, newest first, with download, compare, restore and delete. */
 function VersionsPanel({
   bucket,
@@ -1748,6 +1769,8 @@ export function ExplorerPage() {
   const [transferMode, setTransferMode] = useState<"copy" | "move">("copy");
   const [transferBusy, setTransferBusy] = useState(false);
   // Files at the destination the transfer would replace, once the server said so.
+  // Files that restoring the selection would replace, once the server found them.
+  const [restoreConflict, setRestoreConflict] = useState<TransferConflict | null>(null);
   const [transferConflict, setTransferConflict] = useState<TransferConflict | null>(null);
   useEffect(() => setTransferConflict(null), [transferOpen, transferTargetBucket, transferPrefix, transferMode]);
   const [allBuckets, setAllBuckets] = useState<Bucket[]>([]);
@@ -2160,15 +2183,21 @@ export function ExplorerPage() {
   }
   // Restores the selected files, and everything inside the selected folders,
   // to where they were deleted from.
-  async function restoreSelected() {
+  async function restoreSelected(replace = false) {
     setRestoring(true);
     try {
       const items = [...selected];
-      await api.restoreObjects(bucket, items.filter((k) => !k.endsWith("/")), items.filter((k) => k.endsWith("/")));
+      await api.restoreObjects(bucket, items.filter((k) => !k.endsWith("/")), items.filter((k) => k.endsWith("/")), replace);
+      setRestoreConflict(null);
       setSelected(new Set());
       toast("ok", `Restored ${count(items.length)} item${items.length === 1 ? "" : "s"}.`);
       if (!(await leaveTrashIfEmpty())) load();
     } catch (e) {
+      if (e instanceof ApiError && e.code === "target_exists") {
+        setRestoreConflict(e.data as unknown as TransferConflict); // ask first
+        return;
+      }
+      setRestoreConflict(null);
       toast("error", errorText(e));
     } finally {
       setRestoring(false);
@@ -2507,7 +2536,7 @@ export function ExplorerPage() {
           {trashView ? (
             <div className="flex flex-wrap items-center gap-2">
               {canWrite && (
-                <Button variant="primary" icon={<Undo2 className="size-4" />} busy={restoring} onClick={restoreSelected}>
+                <Button variant="primary" icon={<Undo2 className="size-4" />} busy={restoring} onClick={() => restoreSelected()}>
                   {restoring ? "Restoring…" : "Restore"}
                 </Button>
               )}
@@ -3075,24 +3104,29 @@ export function ExplorerPage() {
           </div>
 
           {transferConflict && (
-            <div role="alert" className="rounded-md border border-danger/30 bg-danger-soft p-3 text-xs">
-              <p className="font-semibold text-danger">
-                {transferConflict.more ? "More than " : ""}
-                {count(transferConflict.conflicts.length)} file{transferConflict.conflicts.length === 1 ? "" : "s"} already
-                exist{transferConflict.conflicts.length === 1 ? "s" : ""} at the destination and will be replaced.
-              </p>
-              <ul className="mt-2 max-h-32 space-y-0.5 overflow-y-auto font-mono text-ink">
-                {transferConflict.conflicts.map((k) => (
-                  <li key={k} className="break-all">
-                    {k}
-                  </li>
-                ))}
-              </ul>
-              <p className="mt-2 text-muted">
-                Replaced files do not go to the Trash. They can only be recovered if the destination bucket has versioning on.
-              </p>
-            </div>
+            <ConflictAlert conflict={transferConflict} where="at the destination" bucket="the destination bucket" />
           )}
+        </div>
+      </Modal>
+
+      <Modal
+        open={!!restoreConflict}
+        onClose={() => !restoring && setRestoreConflict(null)}
+        title="Replace newer files?"
+        footer={
+          <>
+            <Button disabled={restoring} onClick={() => setRestoreConflict(null)}>
+              Cancel
+            </Button>
+            <Button variant="danger" icon={<Undo2 className="size-4" />} busy={restoring} onClick={() => restoreSelected(true)}>
+              {restoring ? "Restoring…" : "Restore and Replace"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <p className="text-sm">Nothing was restored yet. After these files were deleted, others were saved with the same name.</p>
+          {restoreConflict && <ConflictAlert conflict={restoreConflict} where="in the original folders" bucket="this bucket" />}
         </div>
       </Modal>
       <BucketAnalyticsModal open={analyticsOpen} onClose={() => setAnalyticsOpen(false)} bucket={bucket} objects={objects} meta={meta} />
