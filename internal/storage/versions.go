@@ -155,7 +155,7 @@ func (s *Store) StatVersion(ctx context.Context, bucket, key, versionID string) 
 // since it was last read. The returned maps and parts are shared with the
 // cache: callers must not modify them.
 func (s *Store) lookupVersion(ctx context.Context, bucket, key, versionID string) (ObjectInfo, error) {
-	epoch := s.Epoch()
+	epoch := s.objectEpoch.Load()
 	ck := objectCacheKey{bucket, key, versionID}
 	if info, ok := s.objects.Get(ck, epoch); ok {
 		return info, nil
@@ -200,7 +200,7 @@ func (s *Store) DeleteVersion(ctx context.Context, bucket, key, versionID string
 	}
 	var res DeleteResult
 	var dropped []string
-	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.objectTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		bid, err := bucketID(ctx, tx, bucket)
 		if err != nil {
 			return err
@@ -240,7 +240,7 @@ func (s *Store) DeleteVersions(ctx context.Context, bucket string, items []Delet
 	for start := 0; start < len(items); start += deleteBatch {
 		end := min(start+deleteBatch, len(items))
 		var dropped []string
-		err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		err := s.objectTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			dropped = nil // a retried round starts over
 			bid, err := bucketID(ctx, tx, bucket)
 			if err != nil {
@@ -489,7 +489,7 @@ func (s *Store) PurgeKeys(ctx context.Context, bucket string, keys []string) (in
 func (s *Store) purgeKeys(ctx context.Context, bucket string, keys []string) (int, error) {
 	var dropped []string
 	n := 0
-	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.objectTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		dropped, n = nil, 0 // a retried round starts over
 		bid, err := bucketID(ctx, tx, bucket)
 		if err != nil {
@@ -578,7 +578,7 @@ func (s *Store) PurgePrefix(ctx context.Context, bucket, prefix string) (int, er
 			return total, nil
 		}
 		var dropped []string
-		err = s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		err = s.objectTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			keys := map[string]bool{}
 			for _, v := range batch {
 				blobs, err := dropVersion(ctx, tx, bid, v.key, v.id, s.nowNanos())

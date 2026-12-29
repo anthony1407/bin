@@ -110,7 +110,7 @@ func (s *Store) BucketsOwnedBy(ctx context.Context, accessKey string) ([]string,
 
 // GetBucket returns a bucket's settings.
 func (s *Store) GetBucket(ctx context.Context, name string) (Bucket, error) {
-	epoch := s.Epoch()
+	epoch := s.ConfigEpoch()
 	if b, ok := s.buckets.Get(name, epoch); ok {
 		return b, nil
 	}

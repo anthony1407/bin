@@ -68,7 +68,7 @@ func (k *Keyring) Secret(accessKey string) (string, bool) {
 	}
 	ctx := context.Background()
 	k.caches()
-	epoch := k.Store.Epoch()
+	epoch := k.Store.ConfigEpoch()
 	c, hit := k.secrets.Get(accessKey, epoch)
 	if !hit {
 		key, err := k.Store.GetAccessKey(ctx, accessKey)
@@ -120,7 +120,7 @@ func (k *Keyring) Grants(ctx context.Context, accessKey string) (Grants, error) 
 		return FullAccess, nil
 	}
 	k.caches()
-	epoch := k.Store.Epoch()
+	epoch := k.Store.ConfigEpoch()
 	if g, ok := k.grants.Get(accessKey, epoch); ok {
 		return g, nil
 	}

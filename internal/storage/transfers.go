@@ -50,7 +50,7 @@ func (s *Store) SaveTransferJob(ctx context.Context, j TransferJob) error {
 	if !j.Finished.IsZero() {
 		finished = j.Finished.UnixNano()
 	}
-	_, err := s.exec(ctx, `INSERT INTO transfer_jobs (`+transferJobColumns+`)
+	_, err := s.quietExec(ctx, `INSERT INTO transfer_jobs (`+transferJobColumns+`)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET state = excluded.state, copied = excluded.copied,
 			failed = excluded.failed, unchanged = excluded.unchanged, bytes = excluded.bytes,
@@ -90,7 +90,7 @@ func (s *Store) ListTransferJobs(ctx context.Context, kind string) ([]TransferJo
 // InterruptTransferJobs marks the jobs left queued or running by a previous
 // run of bin as failed, and returns how many there were.
 func (s *Store) InterruptTransferJobs(ctx context.Context) (int64, error) {
-	res, err := s.exec(ctx, `UPDATE transfer_jobs SET state = 'failed', error = ?, finished_at = ?
+	res, err := s.quietExec(ctx, `UPDATE transfer_jobs SET state = 'failed', error = ?, finished_at = ?
 		WHERE state IN ('queued', 'running')`, InterruptedJobError, s.nowNanos())
 	if err != nil {
 		return 0, err
@@ -100,7 +100,7 @@ func (s *Store) InterruptTransferJobs(ctx context.Context) (int64, error) {
 
 // PruneTransferJobs keeps the newest MaxTransferJobs finished jobs of a kind.
 func (s *Store) PruneTransferJobs(ctx context.Context, kind string) error {
-	_, err := s.exec(ctx, `DELETE FROM transfer_jobs WHERE kind = ? AND finished_at != 0 AND id NOT IN (
+	_, err := s.quietExec(ctx, `DELETE FROM transfer_jobs WHERE kind = ? AND finished_at != 0 AND id NOT IN (
 		SELECT id FROM transfer_jobs WHERE kind = ? ORDER BY started_at DESC, id LIMIT ?)`, kind, kind, MaxTransferJobs)
 	return err
 }

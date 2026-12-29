@@ -12,7 +12,7 @@ import (
 
 // Quarantine
 //
-// At startup, a blob no metadata points at is normally what a crash left
+// After a start (see sweepBlobs), a blob no metadata points at is normally what a crash left
 // between writing the data and committing it. But every blob written since a
 // backup looks the same when an older meta.db is put in place, and deleting
 // them would turn a recoverable mistake into data loss. So they are moved to
@@ -35,21 +35,14 @@ func (s *Store) quarantine(path string) error {
 
 // restoreQuarantined moves back the quarantined blobs that the metadata
 // refers to again, and returns how many. It runs before queued blobs are
-// deleted, so one that is only waiting for deletion ends there.
+// deleted, so one that is only waiting for deletion goes then.
 func (s *Store) restoreQuarantined(ctx context.Context) (int, error) {
 	restored := 0
-	err := filepath.WalkDir(s.quarantineDir(), func(path string, d fs.DirEntry, err error) error {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil // nothing was ever quarantined
+	err := s.walkBlobs(ctx, s.quarantineDir(), func(path string, referenced bool) error {
+		if !referenced {
+			return nil
 		}
-		if err != nil || d.IsDir() {
-			return err
-		}
-		used, err := s.blobReferenced(ctx, d.Name())
-		if err != nil || !used {
-			return err
-		}
-		dst := s.blobPath(d.Name())
+		dst := s.blobPath(filepath.Base(path))
 		if _, err := os.Stat(dst); err == nil {
 			return nil // the live file wins; this one expires
 		}

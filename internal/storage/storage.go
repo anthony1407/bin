@@ -58,13 +58,15 @@ type Store struct {
 	diskSpace func(dir string) (total, free uint64, err error)
 
 	stopGC context.CancelFunc
+	sweep  sweep
 
 	mu       sync.Mutex
 	inUse    map[string]int  // blobs being read; never deleted meanwhile
 	deferred map[string]bool // queued blobs whose removal waits for readers
 
 	// Read fast path; see cache.go.
-	epoch       atomic.Uint64
+	objectEpoch atomic.Uint64
+	configEpoch atomic.Uint64
 	objects     *EpochCache[objectCacheKey, ObjectInfo]
 	buckets     *EpochCache[string, Bucket]
 	revoked     *EpochCache[string, bool]
@@ -87,7 +89,8 @@ const DefaultReadCache = 128 << 20
 type objectCacheKey struct{ bucket, key, versionID string }
 
 // Open takes exclusive ownership of dir, creating it if needed, brings the
-// metadata schema up to date and repairs anything an unclean shutdown left.
+// metadata schema up to date and repairs what an unclean shutdown left. The
+// part that takes long with many files goes on in the background (sweepBlobs).
 func Open(dir string, log *slog.Logger) (*Store, error) {
 	for _, d := range []string{filepath.Join(dir, ".bin", "tmp"), filepath.Join(dir, "blobs")} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
@@ -123,6 +126,11 @@ func Open(dir string, log *slog.Logger) (*Store, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stopGC = cancel
+	s.sweep.start()
+	go func() {
+		defer close(s.sweep.done)
+		s.sweepBlobs(ctx, log)
+	}()
 	go s.gcLoop(ctx, log)
 	return s, nil
 }
@@ -176,6 +184,7 @@ func (s *Store) openDB() error {
 func (s *Store) Close() error {
 	if s.stopGC != nil {
 		s.stopGC()
+		<-s.sweep.done
 	}
 	s.stopCommitter()
 	var errs []error
@@ -198,8 +207,13 @@ func (s *Store) Close() error {
 // exec runs a single write statement outside a transaction.
 func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	res, err := s.write.ExecContext(ctx, query, args...)
-	s.bump()
+	s.bump(writesAnything)
 	return res, err
+}
+
+// quietExec is exec for statements that change nothing any cache holds.
+func (s *Store) quietExec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return s.write.ExecContext(ctx, query, args...)
 }
 
 // nowNanos is the current time as stored in the database.

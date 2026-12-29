@@ -123,7 +123,7 @@ func (s *Store) RevokeAllShareLinks(ctx context.Context) error {
 // signature of a revoked share link. Unknown signatures (other presigned
 // URLs, links issued before links were recorded) are not revoked.
 func (s *Store) ShareSignatureRevoked(ctx context.Context, signatureHash string) (bool, error) {
-	epoch := s.Epoch()
+	epoch := s.ConfigEpoch()
 	if v, ok := s.revoked.Get(signatureHash, epoch); ok {
 		return v, nil
 	}

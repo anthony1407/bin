@@ -25,6 +25,7 @@ func openClosing(t *testing.T, dir string) *Store {
 	if err != nil {
 		t.Fatal(err)
 	}
+	<-s.sweep.done
 	return s
 }
 

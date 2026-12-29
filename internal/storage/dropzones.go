@@ -91,7 +91,7 @@ func (s *Store) ListDropzones(ctx context.Context) ([]Dropzone, error) {
 
 // RecordDropzoneUpload remembers a file uploaded through a dropzone.
 func (s *Store) RecordDropzoneUpload(ctx context.Context, id string, u DropzoneUpload) error {
-	_, err := s.exec(ctx, `INSERT INTO dropzone_uploads (dropzone_id, key, size, uploaded_at, remote, user_agent)
+	_, err := s.quietExec(ctx, `INSERT INTO dropzone_uploads (dropzone_id, key, size, uploaded_at, remote, user_agent)
 		VALUES (?, ?, ?, ?, ?, ?)`, id, u.Key, u.Size, s.nowNanos(), u.Remote, u.UserAgent)
 	return err
 }

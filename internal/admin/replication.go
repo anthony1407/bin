@@ -165,30 +165,34 @@ func (h *Handler) replicate(ctx context.Context, rule storage.ReplicationRule, r
 	} else if !ok {
 		return errNoRemoteBucket
 	}
-	state, err := h.opts.Store.ReplicationState(ctx, rule.ID)
-	if err != nil {
-		return err
-	}
-	remote, err := remoteListing(ctx, client, rule.RemoteBucket, rule.RemotePrefix)
-	if err != nil {
-		return err
-	}
 	if rule.Direction == "pull" {
-		return h.pull(ctx, client, rule, state, remote, run)
+		return h.pull(ctx, client, rule, run)
 	}
-	return h.push(ctx, client, rule, state, remote, run)
+	return h.push(ctx, client, rule, run)
 }
 
-// remoteListing maps relative keys under prefix to their ETags.
-func remoteListing(ctx context.Context, client *minio.Client, bucket, prefix string) (map[string]string, error) {
-	out := map[string]string{}
-	for obj := range client.ListObjects(ctx, bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+// eachRemote calls fn with the remote objects a rule covers, listPage at a
+// time. It only succeeds if fn got every one of them.
+func eachRemote(ctx context.Context, client *minio.Client, rule storage.ReplicationRule, fn func([]minio.ObjectInfo) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // stops the listing if fn fails
+	page := make([]minio.ObjectInfo, 0, listPage)
+	for obj := range client.ListObjects(ctx, rule.RemoteBucket, minio.ListObjectsOptions{Prefix: rule.RemotePrefix, Recursive: true}) {
 		if obj.Err != nil {
-			return nil, obj.Err
+			return obj.Err
 		}
-		out[strings.TrimPrefix(obj.Key, prefix)] = strings.Trim(obj.ETag, `"`)
+		if page = append(page, obj); len(page) == listPage {
+			if err := fn(page); err != nil {
+				return err
+			}
+			page = page[:0]
+		}
 	}
-	return out, nil
+	// A cancelled listing may just end, looking complete.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn(page)
 }
 
 // The console's trash (.trash/ in each bucket) is never replicated, in either
@@ -220,31 +224,42 @@ func (t *runTally) failed() {
 
 // push sends local objects that are new or changed since the last copy.
 func (h *Handler) push(ctx context.Context, client *minio.Client, rule storage.ReplicationRule,
-	state map[string]storage.ReplicatedObject, remote map[string]string, run *storage.ReplicationRun) error {
+	run *storage.ReplicationRun) error {
+	remote := newRemoteETags()
+	if err := eachRemote(ctx, client, rule, func(objs []minio.ObjectInfo) error {
+		for _, obj := range objs {
+			remote.add(strings.TrimPrefix(obj.Key, rule.RemotePrefix), remoteETag(obj))
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	tally := &runTally{run: run}
-	seen := map[string]bool{}
-	after := ""
-	for {
-		page, err := h.opts.Store.ListObjects(ctx, rule.Bucket, storage.ListOptions{Prefix: rule.Prefix, After: after, MaxKeys: 1000})
+	seen := newKeyIndex[struct{}]()
+	if err := h.eachUnder(ctx, rule.Bucket, rule.Prefix, func(objs []storage.ObjectInfo) error {
+		rels := make([]string, len(objs))
+		for i, o := range objs {
+			rels[i] = strings.TrimPrefix(o.Key, rule.Prefix)
+		}
+		state, err := h.opts.Store.ReplicatedObjects(ctx, rule.ID, rels)
 		if err != nil {
 			return err
 		}
 		var todo []storage.ObjectInfo
-		for _, o := range page.Objects {
+		for i, o := range objs {
 			if inTrash(o.Key) {
-				continue // not seen: copies pushed before this rule skipped the trash count as deleted below
+				continue // not seen: copies pushed before rules skipped the trash count as deleted below
 			}
-			rel := strings.TrimPrefix(o.Key, rule.Prefix)
-			seen[rel] = true
-			last, copied := state[rel]
-			if copied && last.LocalETag == o.ETag && remote[rel] == last.RemoteETag {
+			seen.put(rels[i], struct{}{})
+			last, copied := state[rels[i]]
+			if copied && last.LocalETag == o.ETag && remote.is(rels[i], last.RemoteETag) {
 				continue // unchanged on both sides since the last copy
 			}
 			todo = append(todo, o)
 		}
 		// A failed object is counted and the run goes on; only a cancelled
 		// run or a lost state write stops it.
-		if _, err := parallel(ctx, todo, func(ctx context.Context, o storage.ObjectInfo) error {
+		_, err = parallel(ctx, todo, func(ctx context.Context, o storage.ObjectInfo) error {
 			rel := strings.TrimPrefix(o.Key, rule.Prefix)
 			etag, n, err := h.pushObject(ctx, client, rule, o.Key, rule.RemotePrefix+rel)
 			if err != nil {
@@ -260,35 +275,50 @@ func (h *Handler) push(ctx context.Context, client *minio.Client, rule storage.R
 			}
 			tally.copied(n)
 			return nil
-		}); err != nil {
-			return err
-		}
-		if !page.IsTruncated {
-			break
-		}
-		after = page.NextMarker
+		})
+		return err
+	}); err != nil {
+		return err
 	}
 	if !rule.MirrorDeletes {
 		return nil
 	}
-	for rel, last := range state {
-		if seen[rel] {
-			continue
-		}
-		// Only what this rule wrote and nobody changed since.
-		if etag, ok := remote[rel]; ok && etag == last.RemoteETag {
-			if err := client.RemoveObject(ctx, rule.RemoteBucket, rule.RemotePrefix+rel, minio.RemoveObjectOptions{}); err != nil {
-				run.Failed++
-				h.opts.Log.Warn("replication: remote delete failed", "rule", rule.Name, "key", rel, "err", err)
+	return h.eachReplicated(ctx, rule.ID, func(rels []string, state map[string]storage.ReplicatedObject) error {
+		for _, rel := range rels {
+			if _, ok := seen.get(rel); ok {
 				continue
 			}
-			run.Deleted++
+			// Only what this rule wrote and nobody changed since.
+			if remote.is(rel, state[rel].RemoteETag) {
+				if err := client.RemoveObject(ctx, rule.RemoteBucket, rule.RemotePrefix+rel, minio.RemoveObjectOptions{}); err != nil {
+					run.Failed++
+					h.opts.Log.Warn("replication: remote delete failed", "rule", rule.Name, "key", rel, "err", err)
+					continue
+				}
+				run.Deleted++
+			}
+			if err := h.opts.Store.ForgetReplicatedObject(ctx, rule.ID, rel); err != nil {
+				return err
+			}
 		}
-		if err := h.opts.Store.ForgetReplicatedObject(ctx, rule.ID, rel); err != nil {
+		return nil
+	})
+}
+
+// eachReplicated calls fn with the relative keys a rule copied, and what it
+// copied for each, a page at a time. fn may forget them.
+func (h *Handler) eachReplicated(ctx context.Context, ruleID string, fn func([]string, map[string]storage.ReplicatedObject) error) error {
+	var after *string
+	for {
+		rels, state, err := h.opts.Store.ReplicatedPage(ctx, ruleID, after, listPage)
+		if err != nil || len(rels) == 0 {
 			return err
 		}
+		if err := fn(rels, state); err != nil {
+			return err
+		}
+		after = &rels[len(rels)-1]
 	}
-	return nil
 }
 
 // pushObject uploads one local object; it returns the remote ETag and size.
@@ -305,70 +335,80 @@ func (h *Handler) pushObject(ctx context.Context, client *minio.Client, rule sto
 	return strings.Trim(up.ETag, `"`), info.Size, nil
 }
 
-// pull fetches remote objects that are new or changed since the last copy.
-func (h *Handler) pull(ctx context.Context, client *minio.Client, rule storage.ReplicationRule,
-	state map[string]storage.ReplicatedObject, remote map[string]string, run *storage.ReplicationRun) error {
-	// Neither the remote's trash nor anything that would land in ours is
-	// pulled. Left out of the listing, copies pulled before count as gone
-	// from the remote, so mirror deletes clear them below.
-	for rel := range remote {
-		if inTrash(rule.RemotePrefix+rel) || inTrash(rule.Prefix+rel) {
-			delete(remote, rel)
-		}
-	}
-	rels := make([]string, 0, len(remote))
-	for rel := range remote {
-		rels = append(rels, rel)
-	}
+// pull fetches remote objects that are new or changed since the last copy, as
+// the remote lists them.
+func (h *Handler) pull(ctx context.Context, client *minio.Client, rule storage.ReplicationRule, run *storage.ReplicationRun) error {
+	listed := newKeyIndex[struct{}]()
 	tally := &runTally{run: run}
-	if _, err := parallel(ctx, rels, func(ctx context.Context, rel string) error {
-		remoteETag := remote[rel] // read only while workers run
-		localKey := rule.Prefix + rel
-		last, copied := state[rel]
-		if copied && last.RemoteETag == remoteETag {
-			if cur, err := h.opts.Store.StatObject(ctx, rule.Bucket, localKey); err == nil && cur.ETag == last.LocalETag {
-				return nil // unchanged on both sides since the last copy
+	if err := eachRemote(ctx, client, rule, func(objs []minio.ObjectInfo) error {
+		var rels []string
+		etags := map[string]string{}
+		for _, obj := range objs {
+			rel := strings.TrimPrefix(obj.Key, rule.RemotePrefix)
+			// Neither the remote's trash nor anything that would land in ours
+			// is pulled. Not listed, copies pulled before count as gone from
+			// the remote, so mirror deletes clear them below.
+			if inTrash(obj.Key) || inTrash(rule.Prefix+rel) {
+				continue
 			}
+			rels, etags[rel] = append(rels, rel), remoteETag(obj)
+			listed.put(rel, struct{}{})
 		}
-		info, etag, err := h.copyFromRemote(ctx, client, rule.RemoteBucket, rule.RemotePrefix+rel, rule.Bucket, localKey)
+		state, err := h.opts.Store.ReplicatedObjects(ctx, rule.ID, rels)
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			tally.failed()
-			h.opts.Log.Warn("replication: object not pulled", "rule", rule.Name, "key", rel, "err", err)
-			return nil
-		}
-		if err := h.opts.Store.SetReplicatedObject(ctx, rule.ID, rel, storage.ReplicatedObject{LocalETag: info.ETag, RemoteETag: strings.Trim(etag, `"`)}); err != nil {
 			return err
 		}
-		tally.copied(info.Size)
-		return nil
-	}); err != nil {
+		_, err = parallel(ctx, rels, func(ctx context.Context, rel string) error {
+			localKey := rule.Prefix + rel
+			last, copied := state[rel]
+			if copied && last.RemoteETag == etags[rel] {
+				if cur, err := h.opts.Store.StatObject(ctx, rule.Bucket, localKey); err == nil && cur.ETag == last.LocalETag {
+					return nil // unchanged on both sides since the last copy
+				}
+			}
+			info, etag, err := h.copyFromRemote(ctx, client, rule.RemoteBucket, rule.RemotePrefix+rel, rule.Bucket, localKey)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				tally.failed()
+				h.opts.Log.Warn("replication: object not pulled", "rule", rule.Name, "key", rel, "err", err)
+				return nil
+			}
+			if err := h.opts.Store.SetReplicatedObject(ctx, rule.ID, rel, storage.ReplicatedObject{LocalETag: info.ETag, RemoteETag: strings.Trim(etag, `"`)}); err != nil {
+				return err
+			}
+			tally.copied(info.Size)
+			return nil
+		})
 		return err
+	}); err != nil {
+		return err // without the whole listing, nothing counts as gone
 	}
 	if !rule.MirrorDeletes {
 		return nil
 	}
-	for rel, last := range state {
-		if _, ok := remote[rel]; ok {
-			continue
-		}
-		localKey := rule.Prefix + rel
-		// Only what this rule wrote and nobody changed since.
-		if cur, err := h.opts.Store.StatObject(ctx, rule.Bucket, localKey); err == nil && cur.ETag == last.LocalETag {
-			if err := h.opts.Store.DeleteObject(ctx, rule.Bucket, localKey); err != nil {
-				run.Failed++
-				h.opts.Log.Warn("replication: local delete failed", "rule", rule.Name, "key", localKey, "err", err)
+	return h.eachReplicated(ctx, rule.ID, func(rels []string, state map[string]storage.ReplicatedObject) error {
+		for _, rel := range rels {
+			if _, ok := listed.get(rel); ok {
 				continue
 			}
-			run.Deleted++
+			localKey := rule.Prefix + rel
+			// Only what this rule wrote and nobody changed since.
+			if cur, err := h.opts.Store.StatObject(ctx, rule.Bucket, localKey); err == nil && cur.ETag == state[rel].LocalETag {
+				if err := h.opts.Store.DeleteObject(ctx, rule.Bucket, localKey); err != nil {
+					run.Failed++
+					h.opts.Log.Warn("replication: local delete failed", "rule", rule.Name, "key", localKey, "err", err)
+					continue
+				}
+				run.Deleted++
+			}
+			if err := h.opts.Store.ForgetReplicatedObject(ctx, rule.ID, rel); err != nil {
+				return err
+			}
 		}
-		if err := h.opts.Store.ForgetReplicatedObject(ctx, rule.ID, rel); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // --- API -----------------------------------------------------------------------------------

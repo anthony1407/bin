@@ -87,7 +87,7 @@ func (s *Store) CreateUpload(ctx context.Context, bucket, key string, opts Uploa
 	u.ID = base64.RawURLEncoding.EncodeToString(id[:])
 	headers, _ := json.Marshal(nonNil(opts.Headers))
 	meta, _ := json.Marshal(nonNil(opts.UserMeta))
-	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.quietTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		bid, err := bucketID(ctx, tx, bucket)
 		if err != nil {
 			return err
@@ -175,7 +175,7 @@ func (s *Store) PutPart(ctx context.Context, bucket, key, uploadID string, n int
 		part.Checksums[a] = checksum.Encode(v)
 	}
 	var replaced []string
-	err = s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err = s.quietTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := loadUpload(ctx, tx, bucket, key, uploadID); err != nil {
 			return err // aborted or completed meanwhile
 		}
@@ -369,7 +369,7 @@ func (s *Store) ListUploads(ctx context.Context, bucket string, opts UploadListO
 // AbortUpload discards an upload and its parts.
 func (s *Store) AbortUpload(ctx context.Context, bucket, key, uploadID string) error {
 	var dropped []string
-	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.quietTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := loadUpload(ctx, tx, bucket, key, uploadID); err != nil {
 			return err
 		}
@@ -434,7 +434,7 @@ func (s *Store) expireUploads(ctx context.Context, cutoff time.Time) (int, error
 	for _, id := range ids {
 		var dropped []string
 		gone := false
-		if err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := s.quietTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			dropped, gone = nil, false // a retried round starts over
 			var still string
 			err := tx.QueryRowContext(ctx, uploadIdle, id, cutoff.UnixNano()).Scan(&still)
@@ -483,7 +483,7 @@ type CompleteOptions struct {
 func (s *Store) CompleteUpload(ctx context.Context, bucket, key, uploadID string, opts CompleteOptions) (ObjectInfo, error) {
 	var info ObjectInfo
 	var dropped []string
-	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.objectTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		u, err := loadUpload(ctx, tx, bucket, key, uploadID)
 		if err != nil {
 			return err

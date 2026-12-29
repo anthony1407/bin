@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +110,10 @@ func zipEntryName(key, base string) string {
 	return name
 }
 
+func hasAnyPrefix(s string, prefixes []string) bool {
+	return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(s, p) })
+}
+
 // downloadZip streams a registered selection as a ZIP archive.
 func (h *Handler) downloadZip(w http.ResponseWriter, r *http.Request) {
 	t, ok := h.zips.get(r.PathValue("id"))
@@ -117,27 +122,9 @@ func (h *Handler) downloadZip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	// A file selected along with its folder goes in once.
-	var keys []string
-	seen := map[string]bool{}
-	add := func(k string) {
-		if !seen[k] {
-			seen[k] = true
-			keys = append(keys, k)
-		}
-	}
-	for _, k := range t.keys {
-		add(k)
-	}
-	for _, p := range t.prefixes {
-		objs, err := h.listUnder(ctx, t.bucket, p)
-		if err != nil {
-			h.storageError(w, r, err)
-			return
-		}
-		for _, o := range objs {
-			add(o.Key)
-		}
+	if _, err := h.opts.Store.GetBucket(ctx, t.bucket); err != nil {
+		h.storageError(w, r, err)
+		return
 	}
 
 	hdr := w.Header()
@@ -149,20 +136,20 @@ func (h *Handler) downloadZip(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	zw := zip.NewWriter(w)
-	for _, key := range keys {
+	add := func(key string) {
 		name := zipEntryName(key, t.base)
 		if name == "" {
-			continue // the folder the selection was made in
+			return // the folder the selection was made in
 		}
 		if strings.HasSuffix(name, "/") { // folder marker: keeps empty folders
 			if _, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store}); err != nil {
 				panic(http.ErrAbortHandler)
 			}
-			continue
+			return
 		}
 		info, data, err := h.opts.Store.OpenObject(ctx, t.bucket, key)
 		if errors.Is(err, storage.ErrNoSuchKey) {
-			continue // deleted since it was selected
+			return // deleted since it was selected
 		}
 		if err != nil {
 			h.opts.Log.Error("zip download: opening an object", "bucket", t.bucket, "key", key, "err", err)
@@ -178,6 +165,28 @@ func (h *Handler) downloadZip(w http.ResponseWriter, r *http.Request) {
 				h.opts.Log.Error("corrupt object: SHA-256 mismatch, zip download aborted", "bucket", t.bucket, "key", key)
 			}
 			panic(http.ErrAbortHandler) // the client sees a broken download, not a silently incomplete one
+		}
+	}
+	// A file selected along with its folder goes in once. Folders are listed
+	// as the archive is sent.
+	selected := make(map[string]bool, len(t.keys))
+	for _, k := range t.keys {
+		if !selected[k] {
+			selected[k] = true
+			add(k)
+		}
+	}
+	for i, p := range t.prefixes {
+		if err := h.eachUnder(ctx, t.bucket, p, func(objs []storage.ObjectInfo) error {
+			for _, o := range objs {
+				if !selected[o.Key] && !hasAnyPrefix(o.Key, t.prefixes[:i]) {
+					add(o.Key)
+				}
+			}
+			return nil
+		}); err != nil {
+			h.opts.Log.Error("zip download: listing a folder", "bucket", t.bucket, "prefix", p, "err", err)
+			panic(http.ErrAbortHandler)
 		}
 	}
 	if err := zw.Close(); err != nil {

@@ -104,6 +104,8 @@ var (
 		"The authorization mechanism you have provided is not supported. Please use AWS4-HMAC-SHA256.")
 	errMissingContentSHA = s3err.ErrInvalidRequest.WithMessage(
 		"Missing required header for this request: x-amz-content-sha256")
+	errBadPayloadMode = s3err.ErrInvalidArgument.WithMessage(
+		"x-amz-content-sha256 must be UNSIGNED-PAYLOAD, a STREAMING mode or a valid sha256 value.")
 	errExpired      = s3err.ErrAccessDenied.WithMessage("Request has expired")
 	errNotValidYet  = s3err.ErrAccessDenied.WithMessage("Request is not valid yet")
 	errBadAlgorithm = s3err.ErrAuthorizationQueryMalformed.WithMessage(
@@ -128,8 +130,29 @@ func (v *Verifier) Verify(r *http.Request) (*Auth, error) {
 	case r.URL.Query().Has("X-Amz-Credential"):
 		return v.verifyQuery(r)
 	default:
-		return &Auth{}, nil
+		return verifyAnonymous(r)
 	}
+}
+
+// verifyAnonymous prepares the body of a request without credentials, which
+// may still be aws-chunked: stored as it comes, the object would contain the
+// framing. SDKs announce it in x-amz-content-sha256 while signing, so without
+// credentials often only Content-Encoding tells.
+func verifyAnonymous(r *http.Request) (*Auth, error) {
+	payload := r.Header.Get("X-Amz-Content-Sha256")
+	if payload == "" {
+		if !hasToken(r.Header.Get("Content-Encoding"), awsChunked) {
+			return &Auth{}, nil
+		}
+		payload = StreamingUnsignedTrailer
+	}
+	if !validPayloadMode(payload) {
+		return nil, errBadPayloadMode
+	}
+	if err := wrapBody(r, payload, nil); err != nil {
+		return nil, err
+	}
+	return &Auth{}, nil
 }
 
 // credential is the parsed Credential component: AK/date/region/s3/aws4_request.
@@ -222,7 +245,7 @@ func (v *Verifier) verifyHeader(r *http.Request, authz string) (*Auth, error) {
 		return nil, errMissingContentSHA
 	}
 	if !validPayloadMode(payload) {
-		return nil, s3err.ErrInvalidArgument.WithMessage("x-amz-content-sha256 must be UNSIGNED-PAYLOAD, a STREAMING mode or a valid sha256 value.")
+		return nil, errBadPayloadMode
 	}
 
 	key := v.signingKey(secret, cred.date, cred.region)

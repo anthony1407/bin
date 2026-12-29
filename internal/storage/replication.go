@@ -165,28 +165,51 @@ func (s *Store) RecordReplicationRun(ctx context.Context, id string, run Replica
 	return err
 }
 
-// ReplicationState returns what a rule last copied, by relative key.
-func (s *Store) ReplicationState(ctx context.Context, id string) (map[string]ReplicatedObject, error) {
-	rows, err := s.read.QueryContext(ctx, `SELECT key, local_etag, remote_etag FROM replication_state WHERE rule_id = ?`, id)
+// ReplicatedObjects returns what a rule last copied for the given relative
+// keys; those it never copied are left out.
+func (s *Store) ReplicatedObjects(ctx context.Context, id string, keys []string) (map[string]ReplicatedObject, error) {
+	out := make(map[string]ReplicatedObject, len(keys))
+	return out, s.replicated(ctx, func(key string, o ReplicatedObject) { out[key] = o },
+		`SELECT key, local_etag, remote_etag FROM replication_state
+		WHERE rule_id = ? AND key IN (SELECT value FROM json_each(?))`, id, jsonList(keys))
+}
+
+// ReplicatedPage returns up to limit relative keys a rule copied, in order,
+// with what it copied for each: those following after, or the first ones if
+// it is nil ("" is a key: the marker of the rule's own folder).
+func (s *Store) ReplicatedPage(ctx context.Context, id string, after *string, limit int) ([]string, map[string]ReplicatedObject, error) {
+	from, position := "", ">="
+	if after != nil {
+		from, position = *after, ">"
+	}
+	var keys []string
+	out := map[string]ReplicatedObject{}
+	err := s.replicated(ctx, func(key string, o ReplicatedObject) { keys, out[key] = append(keys, key), o },
+		`SELECT key, local_etag, remote_etag FROM replication_state
+		WHERE rule_id = ? AND key `+position+` ? ORDER BY key LIMIT ?`, id, from, limit)
+	return keys, out, err
+}
+
+func (s *Store) replicated(ctx context.Context, each func(string, ReplicatedObject), query string, args ...any) error {
+	rows, err := s.read.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	out := map[string]ReplicatedObject{}
 	for rows.Next() {
 		var key string
 		var o ReplicatedObject
 		if err := rows.Scan(&key, &o.LocalETag, &o.RemoteETag); err != nil {
-			return nil, err
+			return err
 		}
-		out[key] = o
+		each(key, o)
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // SetReplicatedObject records that a rule copied one object.
 func (s *Store) SetReplicatedObject(ctx context.Context, id, key string, o ReplicatedObject) error {
-	_, err := s.exec(ctx, `INSERT INTO replication_state (rule_id, key, local_etag, remote_etag) VALUES (?, ?, ?, ?)
+	_, err := s.quietExec(ctx, `INSERT INTO replication_state (rule_id, key, local_etag, remote_etag) VALUES (?, ?, ?, ?)
 		ON CONFLICT (rule_id, key) DO UPDATE SET local_etag = excluded.local_etag, remote_etag = excluded.remote_etag`,
 		id, key, o.LocalETag, o.RemoteETag)
 	return err
@@ -194,6 +217,6 @@ func (s *Store) SetReplicatedObject(ctx context.Context, id, key string, o Repli
 
 // ForgetReplicatedObject drops a rule's record of one object.
 func (s *Store) ForgetReplicatedObject(ctx context.Context, id, key string) error {
-	_, err := s.exec(ctx, `DELETE FROM replication_state WHERE rule_id = ? AND key = ?`, id, key)
+	_, err := s.quietExec(ctx, `DELETE FROM replication_state WHERE rule_id = ? AND key = ?`, id, key)
 	return err
 }

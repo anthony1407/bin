@@ -195,6 +195,8 @@ func (h *Handler) copyObjects(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Every key is held in memory, though nothing else about the objects:
+	// whether two of them would collide is only known with all of them.
 	var pairs []storage.Rename
 	added := map[storage.Rename]bool{}
 	add := func(from, to string) {
@@ -209,14 +211,15 @@ func (h *Handler) copyObjects(w http.ResponseWriter, r *http.Request) {
 		add(k, dst+lastSegment(k))
 	}
 	for _, p := range in.Prefixes {
-		objs, err := h.listUnder(ctx, bucket, p)
-		if err != nil {
+		to := dst + lastSegment(p) + "/"
+		if err := h.eachUnder(ctx, bucket, p, func(objs []storage.ObjectInfo) error {
+			for _, o := range objs {
+				add(o.Key, to+strings.TrimPrefix(o.Key, p))
+			}
+			return nil
+		}); err != nil {
 			h.storageError(w, r, err)
 			return
-		}
-		to := dst + lastSegment(p) + "/"
-		for _, o := range objs {
-			add(o.Key, to+strings.TrimPrefix(o.Key, p))
 		}
 	}
 

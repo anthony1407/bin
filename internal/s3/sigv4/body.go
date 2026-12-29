@@ -32,7 +32,8 @@ type chunkSigner struct {
 }
 
 // wrapBody replaces r.Body with a reader that enforces the payload mode.
-// signer is nil for presigned requests, which cannot use signed chunks.
+// signer is nil for presigned and anonymous requests, which cannot use signed
+// chunks.
 func wrapBody(r *http.Request, payload string, signer *chunkSigner) error {
 	switch payload {
 	case UnsignedPayload:
@@ -77,12 +78,24 @@ func wrapBody(r *http.Request, payload string, signer *chunkSigner) error {
 	r.Trailer = cr.trailer
 	r.Header.Del("X-Amz-Decoded-Content-Length")
 	// aws-chunked is a transfer detail, not part of the stored object.
-	if enc := removeToken(r.Header.Get("Content-Encoding"), "aws-chunked"); enc != "" {
+	if enc := removeToken(r.Header.Get("Content-Encoding"), awsChunked); enc != "" {
 		r.Header.Set("Content-Encoding", enc)
 	} else {
 		r.Header.Del("Content-Encoding")
 	}
 	return nil
+}
+
+// awsChunked is the Content-Encoding of a body in AWS's chunked framing.
+const awsChunked = "aws-chunked"
+
+func hasToken(list, token string) bool {
+	for _, t := range strings.Split(list, ",") {
+		if strings.EqualFold(strings.TrimSpace(t), token) {
+			return true
+		}
+	}
+	return false
 }
 
 func removeToken(list, token string) string {

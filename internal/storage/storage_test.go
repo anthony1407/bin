@@ -22,6 +22,7 @@ func openTest(t *testing.T, dir string) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
+	<-s.sweep.done // tests look at the files, and change the clock
 	return s
 }
 

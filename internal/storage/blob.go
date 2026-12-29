@@ -116,6 +116,7 @@ func (s *Store) writeBlob(r io.Reader, size int64, algs []checksum.Algorithm) (i
 	if err = s.mkdirDurable(filepath.Dir(dst)); err != nil {
 		return "", 0, sums, err
 	}
+	s.sweep.born(id)
 	if err = os.Rename(tmp, dst); err != nil {
 		return "", 0, sums, err
 	}

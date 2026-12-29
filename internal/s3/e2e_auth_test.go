@@ -3,10 +3,13 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"bin/internal/auth"
+	"bin/internal/checksum"
 	"bin/internal/s3/sigv4"
 	"bin/internal/secrets"
 	"bin/internal/storage"
@@ -239,6 +243,82 @@ func TestE2EAnonymousPolicies(t *testing.T) {
 	}
 	if _, body := getBody(t, e.root, &awss3.GetObjectInput{Bucket: aws.String("site"), Key: aws.String("inbox/drop.txt")}); body != "dropped" {
 		t.Errorf("anonymous upload content: %q", body)
+	}
+}
+
+// Uploads without credentials may be aws-chunked, announced as SDKs do when
+// they do not sign: only the data is stored, and it is checked.
+func TestE2EAnonymousChunkedUpload(t *testing.T) {
+	ctx := context.Background()
+	e := newAuthE2E(t)
+	mustBucket(t, e.root, "site")
+	e.store.SetBucketPolicy(ctx, "site", auth.Policy{Mode: "custom", Rules: []auth.Rule{{Prefix: "inbox/", Access: auth.WriteOnly}}}.String())
+	const data = "hello chunked world"
+	framed := "5\r\nhello\r\ne\r\n chunked world\r\n0\r\n"
+	crc := checksum.CRC32.New()
+	crc.Write([]byte(data))
+	good := checksum.Encode(crc.Sum(nil))
+	sum := sha256.Sum256([]byte(data))
+	trailer := func(v string) string { return framed + "x-amz-checksum-crc32:" + v + "\r\n\r\n" }
+	for name, tc := range map[string]struct {
+		body    string
+		headers map[string]string
+		want    int
+	}{
+		"content encoding only": {trailer(good), map[string]string{"Content-Encoding": "aws-chunked",
+			"X-Amz-Decoded-Content-Length": "19", "X-Amz-Trailer": "x-amz-checksum-crc32"}, 200},
+		"compressed too": {trailer(good), map[string]string{"Content-Encoding": "gzip,aws-chunked",
+			"X-Amz-Decoded-Content-Length": "19", "X-Amz-Trailer": "x-amz-checksum-crc32"}, 200},
+		"payload header only": {framed + "\r\n", map[string]string{"X-Amz-Content-Sha256": "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+			"X-Amz-Decoded-Content-Length": "19"}, 200},
+		"plain":           {data, nil, 200},
+		"plain, unsigned": {data, map[string]string{"X-Amz-Content-Sha256": "UNSIGNED-PAYLOAD"}, 200},
+		"plain with hash": {data, map[string]string{"X-Amz-Content-Sha256": hex.EncodeToString(sum[:])}, 200},
+		"wrong hash":      {data + "!", map[string]string{"X-Amz-Content-Sha256": hex.EncodeToString(sum[:])}, 400},
+		"wrong checksum": {trailer("AAAAAA=="), map[string]string{"Content-Encoding": "aws-chunked",
+			"X-Amz-Decoded-Content-Length": "19", "X-Amz-Trailer": "x-amz-checksum-crc32"}, 400},
+		"no length":     {trailer(good), map[string]string{"Content-Encoding": "aws-chunked"}, 411},
+		"not framed":    {data, map[string]string{"Content-Encoding": "aws-chunked", "X-Amz-Decoded-Content-Length": "19"}, 400},
+		"signed chunks": {framed, map[string]string{"X-Amz-Content-Sha256": "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", "X-Amz-Decoded-Content-Length": "19"}, 400},
+		"unknown mode":  {framed, map[string]string{"X-Amz-Content-Sha256": "STREAMING-SOMETHING", "X-Amz-Decoded-Content-Length": "19"}, 400},
+	} {
+		t.Run(name, func(t *testing.T) {
+			key := "inbox/" + name
+			req, _ := http.NewRequest("PUT", e.url+"/site/"+url.PathEscape(key), strings.NewReader(tc.body))
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("%d, want %d: %s", resp.StatusCode, tc.want, msg)
+			}
+			got, err := e.root.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String("site"), Key: aws.String(key)})
+			if tc.want != 200 {
+				if err == nil {
+					t.Error("a refused upload was stored")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer got.Body.Close()
+			if b, _ := io.ReadAll(got.Body); string(b) != data {
+				t.Errorf("stored %q", b)
+			}
+			want := ""
+			if name == "compressed too" {
+				want = "gzip"
+			}
+			if enc := aws.ToString(got.ContentEncoding); enc != want {
+				t.Errorf("content encoding %q, want %q", enc, want)
+			}
+		})
 	}
 }
 

@@ -399,7 +399,7 @@ func (s *Store) DeletePrefix(ctx context.Context, bucket, prefix string) (int, e
 			return total, nil
 		}
 		var dropped []string
-		err = s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		err = s.objectTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			bid, err := bucketID(ctx, tx, bucket)
 			if err != nil {
 				return err

@@ -44,7 +44,7 @@ func (s *Store) RenameObjects(ctx context.Context, bucket string, renames []Rena
 		renames = renames[len(chunk):]
 		var dropped []string
 		n := 0
-		err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		err := s.objectTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			dropped, n = nil, 0 // a retried round starts over
 			bid, err := bucketID(ctx, tx, bucket)
 			if err != nil {

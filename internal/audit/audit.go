@@ -69,7 +69,7 @@ type Recorder struct {
 	total   int            // and in all
 	skipped map[string]int // refused requests not recorded in this window, by source
 
-	// The downloads setting, read once per store epoch (any write may have
+	// The downloads setting, read once per config epoch (a write may have
 	// changed it) instead of on every download.
 	dlMu    sync.Mutex
 	dlEpoch uint64
@@ -82,7 +82,7 @@ func (r *Recorder) DownloadsOn(ctx context.Context) bool {
 	if r == nil {
 		return false
 	}
-	epoch := r.store.Epoch()
+	epoch := r.store.ConfigEpoch()
 	r.dlMu.Lock()
 	defer r.dlMu.Unlock()
 	if !r.dlRead || r.dlEpoch != epoch {

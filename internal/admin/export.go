@@ -373,13 +373,13 @@ func (h *Handler) runExportJob(ctx context.Context, client *minio.Client, id, bu
 	}
 
 	// What the remote has, to send only what is new or changed.
-	remote := map[string]minio.ObjectInfo{}
+	remote := newKeyIndex[remoteCopy]()
 	for obj := range client.ListObjects(ctx, bucket, minio.ListObjectsOptions{Recursive: true}) {
 		if obj.Err != nil {
 			h.finishExportJob(id, bucket, obj.Err)
 			return
 		}
-		remote[obj.Key] = obj
+		remote.put(obj.Key, remoteCopy{size: obj.Size, etag: remote.hash(remoteETag(obj)), modified: obj.LastModified.UnixNano()})
 	}
 
 	work := make(chan storage.ObjectInfo)
@@ -423,15 +423,22 @@ list:
 	h.finishExportJob(id, bucket, listErr)
 }
 
+// remoteCopy is what an export needs to know about an object the remote has.
+type remoteCopy struct {
+	size     int64
+	etag     uint64 // hashed by the index
+	modified int64  // UnixNano
+}
+
 // exportOne sends one object unless the remote already has it: same size,
 // and the same ETag or a copy written after this one last changed (multipart
 // ETags differ between servers for the same content).
-func (h *Handler) exportOne(ctx context.Context, client *minio.Client, id, bucket string, o storage.ObjectInfo, remote map[string]minio.ObjectInfo) {
+func (h *Handler) exportOne(ctx context.Context, client *minio.Client, id, bucket string, o storage.ObjectInfo, remote *keyIndex[remoteCopy]) {
 	if ctx.Err() != nil {
 		return
 	}
-	if r, ok := remote[o.Key]; ok && r.Size == o.Size &&
-		(strings.Trim(r.ETag, `"`) == o.ETag || !r.LastModified.Before(o.ModTime)) {
+	if r, ok := remote.get(o.Key); ok && r.size == o.Size &&
+		(r.etag == remote.hash(o.ETag) || r.modified >= o.ModTime.UnixNano()) {
 		h.exports.update(id, func(j *importJob) { j.Unchanged++ })
 		return
 	}
