@@ -2,7 +2,7 @@
 #
 # Every script starts a bin container from $BIN_IMAGE and drives it with real
 # clients (aws-cli, rclone, curl) running in Docker, so the only host
-# requirements are bash, Docker and coreutils. Works on Linux, macOS and Git
+# requirements are bash, Docker, coreutils and (tls.sh) openssl. Works on Linux, macOS and Git
 # Bash on Windows.
 #
 # Environment:

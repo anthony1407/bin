@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -49,5 +52,51 @@ func TestRealIPDisabled(t *testing.T) {
 	}
 	if _, err := ParseTrustedProxies("proxy.example.com"); err == nil {
 		t.Error("host name accepted")
+	}
+}
+
+func TestClientNetwork(t *testing.T) {
+	for ip, want := range map[string]string{
+		"203.0.113.7":            "203.0.113.7",
+		"::ffff:203.0.113.7":     "203.0.113.7",
+		"2001:db8:1:2:3:4:5:6":   "2001:db8:1:2::/64",
+		"2001:db8:1:2:ffff::1":   "2001:db8:1:2::/64",
+		"2001:db8:1:3::1":        "2001:db8:1:3::/64",
+		"fe80::1%eth0":           "fe80::/64",
+		"not an address, though": "not an address, though",
+	} {
+		if got := ClientNetwork(ip); got != want {
+			t.Errorf("%s: %s, want %s", ip, got, want)
+		}
+	}
+}
+
+func TestWarnUntrustedProxy(t *testing.T) {
+	trusted, _ := ParseTrustedProxies("172.16.0.0/12")
+	for _, tc := range []struct {
+		name, remote, xff string
+		want              int
+	}{
+		{"unknown proxy", "192.168.1.10:5000", "203.0.113.7", 1},
+		{"proxy on the same machine", "127.0.0.1:5000", "203.0.113.7", 1},
+		{"trusted proxy", "172.21.0.1:5000", "203.0.113.7", 0},
+		{"direct client", "192.168.1.10:5000", "", 0},
+		{"header forged from outside", "198.51.100.9:5000", "203.0.113.7", 0},
+	} {
+		var logged bytes.Buffer
+		served := 0
+		h := WarnUntrustedProxy(slog.New(slog.NewTextHandler(&logged, nil)), trusted)(
+			http.HandlerFunc(func(http.ResponseWriter, *http.Request) { served++ }))
+		for range 3 {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.RemoteAddr = tc.remote
+			if tc.xff != "" {
+				r.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			h.ServeHTTP(httptest.NewRecorder(), r)
+		}
+		if n := strings.Count(logged.String(), "BIN_TRUSTED_PROXIES"); n != tc.want || served != 3 {
+			t.Errorf("%s: %d warnings, want %d; served %d", tc.name, n, tc.want, served)
+		}
 	}
 }

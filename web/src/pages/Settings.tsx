@@ -12,7 +12,6 @@ import {
   Shield,
   ShieldCheck,
   Terminal,
-  Upload,
 } from "lucide-react";
 import { api, type Bucket, type Info, type ScrubStatus, type Settings } from "../api";
 import { bytes, count, dateTime, duration } from "../lib/format";
@@ -276,10 +275,11 @@ function ScrubCard({ buckets }: { buckets: Bucket[] }) {
 
 // --- TLS / SSL & Certificate Section ----------------------------------------------------
 
-// bin serves plain HTTP; HTTPS comes from a reverse proxy in front of it.
-// Native certificates are planned, so that part is a preview.
+// HTTPS comes from bin's own certificate or from a reverse proxy in front.
 function TLSSection({ info }: { info: Info }) {
   const isHttps = !!info.isTLS;
+  const expires = info.tlsExpires ? new Date(info.tlsExpires) : null;
+  const expired = !!expires && expires.getTime() < Date.now();
   return (
     <div className="space-y-6">
       <Card className="p-6 space-y-5">
@@ -294,18 +294,35 @@ function TLSSection({ info }: { info: Info }) {
             </div>
             <p className="text-xs text-muted mt-0.5">
               {isHttps
-                ? "This page reached bin over HTTPS, through a reverse proxy (X-Forwarded-Proto) or TLS."
+                ? expires ? "bin serves HTTPS itself, on both ports." : "This page reached bin over HTTPS, through a reverse proxy."
                 : "This page reached bin over plain HTTP. Credentials and data travel unencrypted on the network."}
             </p>
           </div>
         </div>
         <div className="rounded-lg border border-line bg-sunken/40 p-4 text-xs leading-relaxed text-muted space-y-2">
-          <div className="font-semibold text-ink">Enable HTTPS today with a reverse proxy</div>
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-ink">With bin's own certificate</span>
+            {expires && (
+              <Badge tone={expired ? "danger" : "ok"}>
+                {expired ? "expired" : "expires"} {expires.toLocaleDateString()}
+              </Badge>
+            )}
+          </div>
+          <p>
+            Set <code className="font-mono text-ink">BIN_TLS_CERT</code> and{" "}
+            <code className="font-mono text-ink">BIN_TLS_KEY</code> to the PEM files of a certificate and its private key,
+            and restart. Both ports then serve only HTTPS. A renewed certificate is picked up from the same files within
+            a minute, without a restart.
+          </p>
+        </div>
+        <div className="rounded-lg border border-line bg-sunken/40 p-4 text-xs leading-relaxed text-muted space-y-2">
+          <div className="font-semibold text-ink">With a reverse proxy</div>
           <p>
             Put Caddy, Nginx or Traefik in front of both ports, terminate TLS there, and forward to bin. Set{" "}
             <code className="font-mono text-ink">BIN_PUBLIC_URL</code> to the HTTPS address of the S3 API so share links
-            use it, and have the proxy send <code className="font-mono text-ink">X-Forwarded-Proto: https</code> so the
-            console marks its cookies secure.
+            use it, and <code className="font-mono text-ink">BIN_TRUSTED_PROXIES</code> to the proxy's address so bin sees
+            each client's own. The proxy must send <code className="font-mono text-ink">X-Forwarded-Proto: https</code> so
+            the console marks its cookies secure.
           </p>
           <pre className="font-mono text-[11px] p-2 rounded bg-card border border-line overflow-x-auto">{`s3.example.com {
   reverse_proxy bin:9000
@@ -314,20 +331,6 @@ console.example.com {
   reverse_proxy bin:9001
 }`}</pre>
         </div>
-      </Card>
-
-      <Card className="p-6 space-y-3">
-        <div className="flex items-center gap-2">
-          <h3 className="font-semibold text-ink text-base">Native TLS certificates</h3>
-          <Badge tone="warn">coming soon</Badge>
-        </div>
-        <p className="text-xs text-muted">
-          Serving HTTPS directly from bin, with a certificate and key you provide, is planned. Until then, use a
-          reverse proxy as shown above.
-        </p>
-        <Button variant="secondary" icon={<Upload className="size-3.5" />} disabled>
-          Configure certificate
-        </Button>
       </Card>
     </div>
   );

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -174,6 +175,16 @@ func runServer(args []string) error {
 	log := slog.New(logging.Tee(logging.New(os.Stderr, cfg.LogFormat, cfg.LogLevel).Handler(), logRing))
 	startupWarnings(log, cfg)
 
+	var cert *server.Certificate
+	var certExpires func() time.Time
+	if cfg.TLSCert != "" {
+		if cert, err = server.LoadCertificate(cfg.TLSCert, cfg.TLSKey, log); err != nil {
+			return fmt.Errorf("loading the TLS certificate (BIN_TLS_CERT, BIN_TLS_KEY): %w", err)
+		}
+		certExpires = cert.Expires
+		log.Info("serving HTTPS on both ports", "certificate", cfg.TLSCert, "expires", cert.Expires().UTC().Format(time.DateOnly))
+	}
+
 	store, err := storage.Open(cfg.DataDir, log)
 	if err != nil {
 		return fmt.Errorf("opening data directory %s: %w", cfg.DataDir, err)
@@ -203,13 +214,14 @@ func runServer(args []string) error {
 		announce(log, cfg, bound)
 		for _, b := range bound {
 			if b.Name == "console" {
-				recordConsoleAddr(log, b.Addr)
+				recordConsoleAddr(log, cfg.TLSCert != "", b.Addr)
 			}
 		}
 	}
 	defer os.Remove(healthAddrFile())
+	warnProxy := server.WarnUntrustedProxy(log, cfg.TrustedProxies)
 	err = server.Run(ctx, log, ready,
-		server.Listener{Name: "s3", Addr: cfg.S3Addr, Handler: server.RealIP(cfg.TrustedProxies, s3.NewHandler(s3.Options{
+		server.Listener{Name: "s3", Addr: cfg.S3Addr, TLS: cert, Handler: warnProxy(server.RealIP(cfg.TrustedProxies, s3.NewHandler(s3.Options{
 			Store:       store,
 			Region:      cfg.Region,
 			Domain:      cfg.Domain,
@@ -220,8 +232,8 @@ func runServer(args []string) error {
 			Audit:       auditLog,
 			Log:         log.With("api", "s3"),
 			LogRequests: cfg.LogRequests,
-		}))},
-		server.Listener{Name: "console", Addr: cfg.ConsoleAddr, Handler: server.RealIP(cfg.TrustedProxies, admin.NewHandler(admin.Options{
+		})))},
+		server.Listener{Name: "console", Addr: cfg.ConsoleAddr, TLS: cert, Handler: warnProxy(server.RealIP(cfg.TrustedProxies, admin.NewHandler(admin.Options{
 			Store:          store,
 			Keys:           keys,
 			Audit:          auditLog,
@@ -236,7 +248,8 @@ func runServer(args []string) error {
 			LogRing:        logRing,
 			RunReplication: true,
 			Panel:          panel,
-		}))},
+			TLSExpires:     certExpires,
+		})))},
 	)
 	if err == nil {
 		log.Info("bin stopped")
@@ -312,13 +325,31 @@ func startupWarnings(log *slog.Logger, cfg *config.Config) {
 	if n := len(cfg.RootSecretKey); n < 16 {
 		log.Warn(fmt.Sprintf("BIN_ROOT_SECRET_KEY has only %d characters; use 16 or more", n))
 	}
+	if exampleSecrets[cfg.RootSecretKey] {
+		log.Warn("BIN_ROOT_SECRET_KEY is the example from bin's documentation, which anyone can read; choose your own")
+	}
+	if cfg.TLSCert != "" {
+		for _, s := range [][2]string{{"BIN_PUBLIC_URL", cfg.PublicURL}, {"BIN_CONSOLE_URL", cfg.ConsoleURL}} {
+			if strings.HasPrefix(s[1], "http://") {
+				log.Warn(fmt.Sprintf("%s starts with http://, but bin serves HTTPS (BIN_TLS_CERT); links to it will not work", s[0]), "url", s[1])
+			}
+		}
+	}
+}
+
+// exampleSecrets are the root secret keys that bin's own help, README and
+// example files show.
+var exampleSecrets = map[string]bool{
+	"change-me-to-something-long": true,
+	"change-me-please":            true,
+	"dev-password-change-me":      true,
 }
 
 // announce prints the startup banner once every listener accepts connections.
 func announce(log *slog.Logger, cfg *config.Config, bound []server.Bound) {
 	urls := map[string][]string{}
 	for _, b := range bound {
-		urls[b.Name] = listenURLs(b.Addr)
+		urls[b.Name] = listenURLs(scheme(cfg.TLSCert != ""), b.Addr)
 	}
 	// Behind Docker port mapping or a proxy, the configured URLs are the ones
 	// users can actually open; the listen addresses would point inside.
@@ -351,34 +382,41 @@ func announce(log *slog.Logger, cfg *config.Config, bound []server.Bound) {
 	os.Stderr.WriteString(b.String())
 }
 
+func scheme(tls bool) string {
+	if tls {
+		return "https"
+	}
+	return "http"
+}
+
 // listenURLs lists how a listener can be reached: every non-loopback IPv4
 // address and 127.0.0.1 when it listens on all interfaces.
-func listenURLs(addr net.Addr) []string {
+func listenURLs(scheme string, addr net.Addr) []string {
 	tcp, ok := addr.(*net.TCPAddr)
 	if !ok {
 		return []string{addr.String()}
 	}
 	port := strconv.Itoa(tcp.Port)
 	if !tcp.IP.IsUnspecified() {
-		return []string{"http://" + net.JoinHostPort(tcp.IP.String(), port)}
+		return []string{scheme + "://" + net.JoinHostPort(tcp.IP.String(), port)}
 	}
 	var out []string
 	if addrs, err := net.InterfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil && !ipn.IP.IsLoopback() && !ipn.IP.IsLinkLocalUnicast() {
-				out = append(out, "http://"+net.JoinHostPort(ipn.IP.String(), port))
+				out = append(out, scheme+"://"+net.JoinHostPort(ipn.IP.String(), port))
 			}
 		}
 	}
-	return append(out, "http://"+net.JoinHostPort("127.0.0.1", port))
+	return append(out, scheme+"://"+net.JoinHostPort("127.0.0.1", port))
 }
 
 // healthAddrFile is where a running server records its console address, so
 // `bin healthcheck` finds it whatever flags or settings chose the port.
 func healthAddrFile() string { return filepath.Join(os.TempDir(), "bin-console.addr") }
 
-func recordConsoleAddr(log *slog.Logger, addr net.Addr) {
-	if err := os.WriteFile(healthAddrFile(), []byte(addr.String()), 0o644); err != nil {
+func recordConsoleAddr(log *slog.Logger, tls bool, addr net.Addr) {
+	if err := os.WriteFile(healthAddrFile(), []byte(scheme(tls)+"://"+addr.String()), 0o644); err != nil {
 		log.Debug("cannot record the console address for healthcheck", "err", err)
 	}
 }
@@ -387,19 +425,16 @@ func recordConsoleAddr(log *slog.Logger, addr net.Addr) {
 // It exists so container images need no shell or HTTP client. The port comes
 // from the running server's record, else BIN_CONSOLE_ADDR, else 9001.
 func healthcheck() error {
-	addr := os.Getenv("BIN_CONSOLE_ADDR")
-	if recorded, err := os.ReadFile(healthAddrFile()); err == nil {
-		addr = strings.TrimSpace(string(recorded))
-	}
-	if addr == "" {
-		addr = ":9001"
-	}
-	_, port, err := net.SplitHostPort(addr)
+	recorded, _ := os.ReadFile(healthAddrFile())
+	url, err := healthURL(strings.TrimSpace(string(recorded)), os.Getenv("BIN_CONSOLE_ADDR"), os.Getenv("BIN_TLS_CERT") != "")
 	if err != nil {
-		return fmt.Errorf("console address %q: %w", addr, err)
+		return err
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get("http://" + net.JoinHostPort("127.0.0.1", port) + "/api/v1/health")
+	// The certificate names the public host, not 127.0.0.1. It is not checked:
+	// this only asks the local server whether it is up, and sends no secret.
+	client := &http.Client{Timeout: 3 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	resp, err := client.Get(url)
 	if err != nil {
 		return err
 	}
@@ -408,6 +443,23 @@ func healthcheck() error {
 		return fmt.Errorf("health endpoint returned %s", resp.Status)
 	}
 	return nil
+}
+
+// healthURL is the health endpoint on the loopback interface: from the running
+// server's record ("https://[::]:9001"), else from the settings.
+func healthURL(recorded, consoleAddr string, tls bool) (string, error) {
+	via, addr, ok := strings.Cut(recorded, "://")
+	if !ok {
+		via, addr = scheme(tls), consoleAddr
+	}
+	if addr == "" {
+		addr = ":9001"
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("console address %q: %w", addr, err)
+	}
+	return via + "://" + net.JoinHostPort("127.0.0.1", port) + "/api/v1/health", nil
 }
 
 // runCompletion generates shell completion scripts for bash, zsh, or fish.

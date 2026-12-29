@@ -39,6 +39,9 @@ type Config struct {
 	// ReadVerify is when served reads are checked against their SHA-256.
 	ReadVerify storage.ReadVerify
 
+	// TLSCert and TLSKey are PEM files; set, both listeners serve HTTPS.
+	TLSCert, TLSKey string
+
 	// TrustedProxies are reverse proxies whose X-Forwarded-For names the real
 	// client; empty = the connection's own address is the client.
 	TrustedProxies []netip.Prefix
@@ -62,6 +65,8 @@ const (
 	envConsoleURL     = "BIN_CONSOLE_URL"
 	envTrustedProxies = "BIN_TRUSTED_PROXIES"
 	envReadVerify     = "BIN_READ_VERIFY"
+	envTLSCert        = "BIN_TLS_CERT"
+	envTLSKey         = "BIN_TLS_KEY"
 )
 
 // Setting documents one configuration variable, for --help and validation.
@@ -85,6 +90,8 @@ var Settings = []Setting{
 	{envDomain, nil, "", "domain for virtual-host style requests (bucket.domain); empty = path style only"},
 	{envPublicURL, nil, "", "S3 API URL as clients see it (e.g. https://s3.example.com), used in share links"},
 	{envConsoleURL, nil, "", "console URL as users see it (e.g. http://localhost:9101), shown at startup"},
+	{envTLSCert, nil, "", "PEM file with the TLS certificate and its chain; with BIN_TLS_KEY, both ports serve HTTPS"},
+	{envTLSKey, nil, "", "PEM file with the certificate's private key"},
 	{envTrustedProxies, nil, "", "reverse proxies (IPs or CIDRs, comma separated) whose X-Forwarded-For gives the client IP"},
 	{envMasterKey, nil, "(generated)", "key that encrypts secrets at rest; generated in the data directory if unset"},
 	{envLogLevel, nil, "info", "debug, info, warn or error"},
@@ -233,6 +240,8 @@ func Load(getenv func(string) string) (*Config, error) {
 		RootSecretKey: get(envRootSecretKey, ""),
 		MasterKey:     get(envMasterKey, ""),
 		LogFormat:     get(envLogFormat, "text"),
+		TLSCert:       get(envTLSCert, ""),
+		TLSKey:        get(envTLSKey, ""),
 	}
 	if len(conflicts) > 0 {
 		return nil, errors.Join(conflicts...)
@@ -287,6 +296,9 @@ func (c *Config) validate() error {
 	}
 	if c.ConsoleURL != "" && !strings.HasPrefix(c.ConsoleURL, "http://") && !strings.HasPrefix(c.ConsoleURL, "https://") {
 		errs = append(errs, fmt.Errorf("%s must start with http:// or https://", envConsoleURL))
+	}
+	if (c.TLSCert == "") != (c.TLSKey == "") {
+		errs = append(errs, fmt.Errorf("%s and %s must be set together", envTLSCert, envTLSKey))
 	}
 	if c.S3Addr == c.ConsoleAddr {
 		errs = append(errs, fmt.Errorf("%s and %s must not be the same address", envS3Addr, envConsoleAddr))

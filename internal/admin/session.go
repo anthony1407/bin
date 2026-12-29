@@ -76,7 +76,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	}
 	try := h.limiter.begin("")
 	defer try.cancel()
-	if mustWait(w, try.reserve(ip, maxLoginFailures), tooManySignIns) {
+	if mustWait(w, try.reserveFrom(ip, in.AccessKey), tooManySignIns) {
 		return
 	}
 	akOK := subtle.ConstantTimeCompare([]byte(in.AccessKey), []byte(h.opts.Keys.RootAccessKey)) == 1

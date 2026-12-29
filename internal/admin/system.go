@@ -37,6 +37,10 @@ func (h *Handler) info(w http.ResponseWriter, r *http.Request) {
 		h.storageError(w, r, err)
 		return
 	}
+	var tlsExpires *time.Time // null: bin itself serves plain HTTP
+	if h.opts.TLSExpires != nil {
+		tlsExpires = optionalTime(h.opts.TLSExpires())
+	}
 	var objects, bytes int64
 	for _, u := range usage {
 		objects += u.Objects
@@ -58,7 +62,8 @@ func (h *Handler) info(w http.ResponseWriter, r *http.Request) {
 		"logRequests": h.opts.LogRequests,
 		"logLevel":    h.opts.LogLevel,
 		"logFormat":   h.opts.LogFormat,
-		"isTLS":       r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		"isTLS":       isHTTPS(r),
+		"tlsExpires":  tlsExpires,
 		"startedAt":   h.started.UTC(),
 		"uptime":      int64(time.Since(h.started).Seconds()),
 		"buckets":     len(usage),

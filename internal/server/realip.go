@@ -1,10 +1,12 @@
 package server
 
 import (
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 )
 
 // RealIP replaces the request's RemoteAddr with the client's address when the
@@ -21,15 +23,7 @@ func RealIP(trusted []netip.Prefix, next http.Handler) http.Handler {
 	if len(trusted) == 0 {
 		return next
 	}
-	isTrusted := func(a netip.Addr) bool {
-		a = a.Unmap()
-		for _, p := range trusted {
-			if p.Contains(a) {
-				return true
-			}
-		}
-		return false
-	}
+	isTrusted := func(a netip.Addr) bool { return containsAddr(trusted, a) }
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, port, err := net.SplitHostPort(r.RemoteAddr)
 		peer, perr := netip.ParseAddr(host)
@@ -59,6 +53,53 @@ func RealIP(trusted []netip.Prefix, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func containsAddr(prefixes []netip.Prefix, a netip.Addr) bool {
+	a = a.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// WarnUntrustedProxy returns a middleware that logs once when requests seem to
+// come through a reverse proxy missing from trusted: they carry
+// X-Forwarded-For and arrive from a private address. All its clients then
+// share one address, in the audit log and in the limits on failed sign-ins.
+func WarnUntrustedProxy(log *slog.Logger, trusted []netip.Prefix) func(http.Handler) http.Handler {
+	var warned atomic.Bool
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !warned.Load() && r.Header.Get("X-Forwarded-For") != "" {
+				host, _, _ := net.SplitHostPort(r.RemoteAddr)
+				peer, err := netip.ParseAddr(host)
+				peer = peer.Unmap()
+				if err == nil && (peer.IsPrivate() || peer.IsLoopback()) && !containsAddr(trusted, peer) && warned.CompareAndSwap(false, true) {
+					log.Warn("requests seem to come through a reverse proxy that is not trusted, so all its clients count as one address; "+
+						"if it is yours, add it to BIN_TRUSTED_PROXIES", "proxy", peer.String())
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// ClientNetwork returns what to count a client's failures under: its IPv4
+// address, or the /64 network of its IPv6 one, since a single IPv6 client can
+// use any address of its network.
+func ClientNetwork(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	if a = a.Unmap().WithZone(""); a.Is4() {
+		return a.String()
+	}
+	p, _ := a.Prefix(64)
+	return p.String()
 }
 
 // ParseTrustedProxies reads a comma or space separated list of IP addresses

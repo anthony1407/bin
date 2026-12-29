@@ -115,7 +115,7 @@ jobs:
         # Every script of test/integration/run-all.sh, in groups that take
         # about the same time.
         scripts:
-          - objects import cli
+          - objects import cli tls
           - multipart replication dropzone
           - versioning list buckets
           - admin sigv4 identity

@@ -189,3 +189,19 @@ func TestFileUnknownKey(t *testing.T) {
 		t.Fatalf("error = %v", err)
 	}
 }
+
+func TestTLSFilesGoTogether(t *testing.T) {
+	t.Chdir(t.TempDir())
+	env := map[string]string{"BIN_ROOT_ACCESS_KEY": "admin", "BIN_ROOT_SECRET_KEY": "long-secret", "BIN_TLS_CERT": "/certs/c.pem"}
+	if _, err := Load(envOf(env)); err == nil || !strings.Contains(err.Error(), "BIN_TLS_KEY") {
+		t.Errorf("certificate without key: %v", err)
+	}
+	env["BIN_TLS_KEY"] = "/certs/k.pem"
+	if c, err := Load(envOf(env)); err != nil || c.TLSCert != "/certs/c.pem" || c.TLSKey != "/certs/k.pem" {
+		t.Errorf("both: %+v %v", c, err)
+	}
+	delete(env, "BIN_TLS_CERT")
+	if _, err := Load(envOf(env)); err == nil || !strings.Contains(err.Error(), "BIN_TLS_CERT") {
+		t.Errorf("key without certificate: %v", err)
+	}
+}

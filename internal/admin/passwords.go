@@ -66,7 +66,7 @@ func (h *Handler) activateConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	try := h.limiter.begin("")
 	defer try.cancel()
-	if mustWait(w, try.reserve(ip, maxLoginFailures), tooManySignIns) {
+	if mustWait(w, try.reserveFrom(ip, in.AccessKey), tooManySignIns) {
 		return
 	}
 	k, ok := h.consoleKey(r.Context(), in.AccessKey)
@@ -133,7 +133,7 @@ func (h *Handler) changeOwnPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	try := h.limiter.begin("")
 	defer try.cancel()
-	if mustWait(w, try.reserve(ip, maxLoginFailures), tooManySignIns) ||
+	if mustWait(w, try.reserveFrom(ip, k.AccessKey), tooManySignIns) ||
 		mustWait(w, try.reserveAccount(k.AccessKey, maxLoginFailures), tooManyOnAccount) {
 		return
 	}

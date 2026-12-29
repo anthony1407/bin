@@ -27,7 +27,7 @@ access, existing or not.
 
 After 10 failed attempts within 15 minutes on one account (password, code or
 secret key), that account answers `429` with `Retry-After` whatever IP the
-attempts come from, on top of the per-IP limit. For root the account limit is
+attempts come from, on top of the limits per IP below. For root the account limit is
 100, so that no single address can lock it. Signing in forgives the earlier
 failures on that same account only.
 
@@ -53,8 +53,10 @@ Rules for every other endpoint:
 - Requests other than GET/HEAD must send `X-CSRF-Token: <csrfToken>`, or get
   `403 bad_csrf_token`.
 - A browser `Origin` header must match the host, or `403 bad_origin`.
-- After 10 failed sign-ins from one IP within 15 minutes, `POST /login`
-  answers `429` with `Retry-After`.
+- `POST /login` and the other sign-in forms answer `429` with `Retry-After`
+  after 10 failures within 15 minutes with one name from one IP, whether the
+  account exists or not, or after 100 from one IP in all. The IPv6 addresses
+  of one /64 network count as one.
 - Sessions last 12 hours. Changing root's credentials (at the next start) ends
   every admin session; changing an identity provider's configuration, or
   turning it off, ends the sessions opened through it, except the one that
@@ -270,7 +272,7 @@ Sign-in endpoints, no session needed:
 
 OpenID uses the authorization code flow with PKCE (S256), a nonce, and a state
 bound to the browser by a cookie; each state works once, for 10 minutes.
-LDAP sign-ins share the root login's rate limit per IP.
+LDAP sign-ins have the same limits per IP as `POST /login`.
 
 ### Replication rules
 

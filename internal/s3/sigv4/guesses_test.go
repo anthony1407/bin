@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -32,6 +33,12 @@ func TestShortSecretGuessesAreLimited(t *testing.T) {
 	}
 	if _, err := v.Verify(signedGet("192.0.2.2:1000")); !errors.Is(err, s3err.ErrSignatureDoesNotMatch) {
 		t.Errorf("another address: %v", err)
+	}
+	for i := range maxGuesses { // any address of one IPv6 network is the same caller
+		v.Verify(signedGet("[2001:db8:1:2::" + strconv.Itoa(i) + "]:1000"))
+	}
+	if _, err := v.Verify(signedGet("[2001:db8:1:2:ffff::]:1000")); !errors.Is(err, s3err.ErrSlowDown) {
+		t.Errorf("after %d guesses from one IPv6 network: %v", maxGuesses, err)
 	}
 	now = now.Add(guessWindow)
 	r := signedGet("192.0.2.1:1000")

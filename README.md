@@ -182,6 +182,7 @@ Settings come from environment variables or from `KEY=VALUE` lines in
 | `BIN_DOMAIN` | | Enables virtual-host style requests (`bucket.domain`) |
 | `BIN_PUBLIC_URL` | | S3 URL as clients see it (e.g. `https://s3.example.com`); used in share links |
 | `BIN_CONSOLE_URL` | | Console URL as users see it (e.g. `https://console.example.com`); shown at startup |
+| `BIN_TLS_CERT`, `BIN_TLS_KEY` | | PEM files of a certificate (with its chain) and its private key: both ports then serve HTTPS; see [HTTPS](#https) |
 | `BIN_TRUSTED_PROXIES` | | Reverse proxies (IPs or CIDRs, comma separated) whose `X-Forwarded-For` gives the real client IP for the audit log, sign-in limits and dropzone records; see below |
 | `BIN_MASTER_KEY` | generated | Key that encrypts secrets at rest; see [Backups](#backups) |
 | `BIN_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
@@ -200,10 +201,38 @@ bin server /data --address :9100 --console-address :9101
 Unknown `BIN_*` variables are reported at startup with a suggestion, so typos
 do not go unnoticed.
 
+### HTTPS
+
+By default bin serves plain HTTP: passwords and data cross the network
+unencrypted. Use either of these when clients are not on the same machine:
+
+- **Its own certificate**: set `BIN_TLS_CERT` and `BIN_TLS_KEY`. Both ports
+  serve HTTPS (TLS 1.2 or later) and stop answering plain HTTP. A renewed
+  certificate is picked up from the same files within a minute, without a
+  restart; until it can be read, bin keeps serving the previous one. bin warns
+  in its log 7 days before the certificate expires.
+- **A reverse proxy** (Caddy, Nginx, Traefik) that terminates TLS. Set
+  `BIN_TRUSTED_PROXIES` too, as below.
+
+In both cases set `BIN_PUBLIC_URL` and `BIN_CONSOLE_URL` to the `https://`
+addresses. In a container, mount the files and make them readable by user 65532:
+
+```sh
+docker run -d --name bin -p 9000:9000 -p 9001:9001 -v bin-data:/data \
+  -v ./certs:/certs:ro -e BIN_TLS_CERT=/certs/fullchain.pem -e BIN_TLS_KEY=/certs/privkey.pem \
+  -e BIN_ROOT_ACCESS_KEY=... -e BIN_ROOT_SECRET_KEY=... bin:dev
+```
+
+Mount the folder, not each file: a file mounted on its own keeps its old
+content when the renewal replaces it. Clients must trust the certificate's
+issuer; for a private one, use e.g. `aws --ca-bundle ca.pem`.
+
 ### Client IP addresses
 
 bin records who connects (audit log, dropzone uploads) by the connection's
-address. Two setups hide it:
+address, and also limits failed sign-ins by it: 10 on one account and 100 in
+total from one address in 15 minutes. Two setups hide it, so that all clients
+share one address:
 
 - **Docker Desktop** (Windows, macOS) forwards published ports through its own
   network, so every client shows up as the Docker gateway (e.g. `172.21.0.1`).
@@ -296,7 +325,7 @@ go run ./cmd/bin server ./data --address :9100 --console-address :9101
 ```sh
 make test         # Go unit and end-to-end tests (no Docker needed)
 make vet          # go vet and gofmt
-make integration  # aws-cli, rclone and curl against the image (needs Docker)
+make integration  # aws-cli, rclone and curl against the image (needs Docker and openssl)
 make crash        # SIGKILL durability tests (needs Docker and Go)
 make check        # all of the above
 ```
@@ -306,7 +335,9 @@ named, against the image in `BIN_IMAGE` (default `bin:dev`).
 
 GitHub Actions runs all of them on every push to `main` and every pull request,
 plus the race detector, a build of the console and `go vet` for Windows and
-macOS (`.github/workflows/ci.yml`).
+macOS (`.github/workflows/ci.yml`). Known vulnerabilities in the dependencies
+are looked for every week and whenever they change
+(`.github/workflows/dependencies.yml`).
 
 ## Scope and limits
 
@@ -321,8 +352,7 @@ erasure coding. Not supported yet:
   same folder are not a two-way sync.
 
 Some console screens are previews of planned features and are not connected
-to the server yet: **Policies**, native TLS certificates in **Settings**, and
-the lifecycle section of bucket settings. They are marked "coming soon" and
+to the server yet: **Policies** and the lifecycle section of bucket settings. They are marked "coming soon" and
 change nothing on the server.
 
 ## Documentation

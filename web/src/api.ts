@@ -166,7 +166,10 @@ export interface Info {
   /** From BIN_LOG_LEVEL / BIN_LOG_FORMAT at startup; empty on older servers. */
   logLevel?: string;
   logFormat?: string;
+  /** Whether this page reached bin over HTTPS, its own or a proxy's. */
   isTLS?: boolean;
+  /** When the certificate bin serves HTTPS with expires; null without one. */
+  tlsExpires?: string | null;
   startedAt: string;
   uptime: number;
   buckets: number;

@@ -46,6 +46,9 @@ type Options struct {
 	// BIN_LOG_LEVEL and BIN_LOG_FORMAT at startup.
 	LogLevel  string
 	LogFormat string
+	// TLSExpires tells when the certificate bin serves HTTPS with expires;
+	// nil when it serves plain HTTP.
+	TLSExpires func() time.Time
 	// LogRing holds the latest log lines for GET /logs; nil serves none.
 	LogRing *logging.Ring
 	// RunReplication runs replication rules on their schedule and empties

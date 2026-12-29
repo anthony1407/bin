@@ -196,9 +196,11 @@ func (h *Handler) loginLDAP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "ldap_disabled", "LDAP sign-in is not configured.")
 		return
 	}
-	try := h.limiter.begin("ldap:" + truncate(in.Username, 256))
+	// Directories ignore case and repeated spaces: count them as one name.
+	account := "ldap:" + truncate(strings.ToLower(strings.Join(strings.Fields(in.Username), " ")), 256)
+	try := h.limiter.begin(account)
 	defer try.cancel()
-	if mustWait(w, try.reserve(ip, maxLoginFailures), tooManySignIns) {
+	if mustWait(w, try.reserveFrom(ip, account), tooManySignIns) {
 		return
 	}
 	userDN, err := h.ldapAuthenticate(c, in.Username, in.Password)

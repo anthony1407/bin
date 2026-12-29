@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"bin/internal/s3/s3err"
+	"bin/internal/server"
 )
 
 const (
@@ -317,7 +318,7 @@ func (v *Verifier) verifyQuery(r *http.Request) (*Auth, error) {
 // the limit on guesses, and then requires the x-amz-* headers to be signed.
 func (v *Verifier) checkSignature(r *http.Request, accessKey, secret string, signedHeaders []string, match func() bool) error {
 	guessable := len(secret) < guessableSecret
-	id := accessKey + "@" + remoteHost(r)
+	id := accessKey + "@" + server.ClientNetwork(remoteHost(r))
 	if guessable && v.guesses.blocked(id, v.now()) {
 		return errTooManyGuesses
 	}

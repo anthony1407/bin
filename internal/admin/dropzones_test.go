@@ -174,8 +174,8 @@ func TestLoginLimiterForgetsOldIPs(t *testing.T) {
 	now = now.Add(loginWindow + time.Second)
 	l.failAs("192.0.2.1", "", 0)
 	l.failAs("192.0.2.2", "", 0)
-	if len(l.tries) != 2 {
-		t.Errorf("%d IPs tracked after the sweep, want 2", len(l.tries))
+	if len(l.tries) != 4 { // each address, and the name tried from it
+		t.Errorf("%d entries after the sweep, want 4", len(l.tries))
 	}
 }
 

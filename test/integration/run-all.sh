@@ -6,7 +6,7 @@ set -uo pipefail
 DIR=$(dirname "$0")
 failed=()
 if [ $# -eq 0 ]; then
-  set -- cli sigv4 buckets objects list multipart versioning admin import replication dropzone identity
+  set -- cli tls sigv4 buckets objects list multipart versioning admin import replication dropzone identity
 fi
 for script in "$@"; do
   echo "=== $script"

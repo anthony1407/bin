@@ -5,10 +5,15 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"bin/internal/server"
 )
 
 // Brute-force protection of every sign-in form. Failures are counted per
-// address and per account. An attempt takes its place in both counts before
+// account, per name tried from one address, and per address. The last has a
+// higher limit: everyone in an office, or behind a proxy bin does not know,
+// shares one address, and a person who forgot their password must not keep the
+// others out. An attempt takes its place in every count before
 // its credentials are checked, so a burst of simultaneous attempts gets no
 // more guesses than the limit, and gives it back if it did not fail.
 //
@@ -17,13 +22,18 @@ import (
 // at someone else's password, root's above all.
 
 const (
+	// maxLoginFailures is the limit on one account, and on one name (existing
+	// or not) tried from one address.
 	maxLoginFailures = 10
-	loginWindow      = 15 * time.Minute
+	// maxAddressFailures is the limit on one address over all names: it stops
+	// trying a few common passwords on many accounts.
+	maxAddressFailures = 100
+	loginWindow        = 15 * time.Minute
 
 	// maxRootFailures is the limit on root's account from all addresses
 	// together. It is higher than a user's because a locked root has no
-	// administrator to turn to: one address alone, stopped by its own limit,
-	// can never reach it.
+	// administrator to turn to: one address alone, stopped after
+	// maxLoginFailures guesses at root, can never reach it.
 	maxRootFailures = 100
 )
 
@@ -38,6 +48,11 @@ const sweepAbove = 10000
 // not help. (It also means someone can lock an account for a while by
 // failing on purpose; the window is short and an admin can still help.)
 func accountLimit(accessKey string) string { return "key:" + accessKey }
+
+// nameLimit is the limiter entry of one name tried from one address. It is
+// kept for names that do not exist too, or the limit would tell which do.
+// Names are hashed: people type secrets into the wrong field.
+func nameLimit(address, name string) string { return address + " " + hashToken(name) }
 
 // loginTry is one attempt, counted under one or more entries of the limiter.
 type loginTry struct {
@@ -99,7 +114,7 @@ func (l *loginLimiter) wait(tries []*loginTry, limit int) time.Duration {
 func (l *loginLimiter) blocked(ip string) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.wait(l.recent(ip), maxLoginFailures)
+	return l.wait(l.recent(server.ClientNetwork(ip)), maxAddressFailures)
 }
 
 // signInAttempt is an attempt in progress. It ends with failed or succeeded;
@@ -134,6 +149,16 @@ func (a *signInAttempt) reserve(entry string, limit int) time.Duration {
 		}
 	}
 	return 0
+}
+
+// reserveFrom counts the attempt under its address, and under the name it
+// tries from there.
+func (a *signInAttempt) reserveFrom(ip, name string) time.Duration {
+	address := server.ClientNetwork(ip)
+	if wait := a.reserve(address, maxAddressFailures); wait > 0 {
+		return wait
+	}
+	return a.reserve(nameLimit(address, name), maxLoginFailures)
 }
 
 // reserveAccount counts the attempt against an existing account too.

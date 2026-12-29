@@ -42,6 +42,10 @@ services:
       # startup banner. The defaults follow the published host ports.
       BIN_PUBLIC_URL: ${BIN_PUBLIC_URL:-http://127.0.0.1:${BIN_S3_PORT:-9000}}
       BIN_CONSOLE_URL: ${BIN_CONSOLE_URL:-http://127.0.0.1:${BIN_CONSOLE_PORT:-9001}}
+      # Serve HTTPS: paths inside the container, see "volumes" below. Set the two
+      # URLs above to https:// as well.
+      BIN_TLS_CERT: ${BIN_TLS_CERT:-}
+      BIN_TLS_KEY: ${BIN_TLS_KEY:-}
       # Behind a reverse proxy, its address/network, so bin records real client IPs.
       BIN_TRUSTED_PROXIES: ${BIN_TRUSTED_PROXIES:-}
       BIN_MASTER_KEY: ${BIN_MASTER_KEY:-}
@@ -55,6 +59,9 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - bin-data:/data
+      # Certificate for BIN_TLS_CERT=/certs/fullchain.pem, BIN_TLS_KEY=/certs/privkey.pem
+      # (readable by user 65532).
+      # - ./certs:/certs:ro
     # The image has no curl or wget: bin checks itself.
     # Load balancers can also probe http://<host>:9000/_health/live.
     healthcheck:
