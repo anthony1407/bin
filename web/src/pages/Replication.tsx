@@ -28,6 +28,7 @@ import { ReplicationRules } from "./ReplicationRules";
 import { SavedExports } from "./Export";
 import { TransferHistory } from "./TransferHistory";
 import { bytes, count, dateTime, relative } from "../lib/format";
+import { importedKeysCsv } from "../lib/importedKeysCsv";
 
 export function ReplicationPage() {
   const [buckets, setBuckets] = useState<Bucket[]>([]);
@@ -778,12 +779,7 @@ const kindLabels = { policy: "Policy", group: "Group", user: "User", accessKey: 
 function IAMReport({ result }: { result: ImportIAMResult }) {
   const { copied, copy } = useCopy();
   const downloadCSV = () => {
-    const quote = (s: string) => `"${s.replaceAll('"', '""')}"`;
-    const rows = [
-      ["access_key", "secret_key", "kind", "user", "enabled", "groups"],
-      ...result.keys.map((k) => [k.accessKey, k.secretKey, k.kind, k.parent ?? "", String(k.enabled), k.groups.join(" ")]),
-    ];
-    const url = URL.createObjectURL(new Blob([rows.map((r) => r.map(quote).join(",")).join("\n") + "\n"], { type: "text/csv" }));
+    const url = URL.createObjectURL(new Blob([importedKeysCsv(result.keys)], { type: "text/csv" }));
     const a = document.createElement("a");
     a.href = url;
     a.download = "imported-access-keys.csv";

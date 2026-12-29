@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { AuditEntry } from "../src/api";
 import { auditCsv } from "../src/lib/auditExport.ts";
 import { csvField } from "../src/lib/csv.ts";
+import { importedKeysCsv } from "../src/lib/importedKeysCsv.ts";
 import { LogFeed, type LogPage } from "../src/lib/logFeed.ts";
 import { measureSpeed } from "../src/lib/speed.ts";
 
@@ -41,6 +42,19 @@ test("CSV fields: quoting, and names that look like formulas", () => {
   assert.equal(csvField('=HYPERLINK("http://x")'), `"'=HYPERLINK(""http://x"")"`);
   for (const s of ["+1", "-1", "@SUM(A1)", " =1", "\t=1"]) assert.equal(csvField(s)[0], "'", JSON.stringify(s));
   assert.equal(csvField("folder/=a"), "folder/=a");
+});
+
+test("imported keys: remote names cannot be formulas, and secrets are saved as they are", () => {
+  const csv = importedKeysCsv([
+    { accessKey: "ana", secretKey: "+abc/=", kind: "user", enabled: true, groups: ["a", "b"] },
+    { accessKey: "=1+1", secretKey: "s", kind: "accessKey", parent: "@SUM(A1)", enabled: false, groups: ["-1,2"] },
+  ]);
+  assert.deepEqual(csv.split("\n"), [
+    "access_key,secret_key,kind,user,enabled,groups",
+    'ana,"+abc/=",user,,true,a b',
+    `'=1+1,"s",accessKey,'@SUM(A1),false,"'-1,2"`,
+    "",
+  ]);
 });
 
 /** A server whose log can be restarted. */

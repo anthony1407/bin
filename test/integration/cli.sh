@@ -9,13 +9,17 @@ check "docker run IMAGE --help lists the settings" "BIN_ROOT_ACCESS_KEY" "$(dock
 check "unknown command fails with a hint" 'run "bin --help"' "$(docker run --rm "$IMAGE" frobnicate 2>&1; echo "exit=$?")"
 check "missing credentials are explained" "BIN_ROOT_ACCESS_KEY (or BIN_ROOT_USER, BIN_ACCESS_KEY) is required" "$(docker run --rm "$IMAGE" 2>&1)"
 check "--help lists the credential aliases" "also accepted: BIN_ROOT_USER, BIN_ACCESS_KEY" "$(docker run --rm "$IMAGE" --help)"
+create_network
 for pair in "BIN_ROOT_USER BIN_ROOT_PASSWORD" "BIN_ACCESS_KEY BIN_SECRET_KEY"; do
   set -- $pair
   docker rm -f bin-alias >/dev/null 2>&1
   docker run -d --name bin-alias --network "$NET" -e "$1=$AK" -e "$2=$SK" "$IMAGE" >/dev/null
-  sleep 2
-  check "credentials via $1 / $2" "200" \
-    "$(curl_ -s -o /dev/null -w '%{http_code}' "http://bin-alias:9001/api/v1/health")"
+  for _ in $(seq 1 30); do
+    code=$(curl_ -s -o /dev/null -w '%{http_code}' "http://bin-alias:9001/api/v1/health")
+    [ "$code" = 200 ] && break
+    sleep 1
+  done
+  check "credentials via $1 / $2" "200" "$code"
   docker rm -f bin-alias >/dev/null 2>&1
 done
 check "conflicting aliases are rejected" "are set to different values" \

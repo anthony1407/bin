@@ -43,9 +43,13 @@ WORK_NATIVE=$(native "$WORK")
 
 # --- server ----------------------------------------------------------------------
 
+# create_network makes the test network if it is not there yet. start_server
+# calls it; a script that runs a container before that must call it too.
+create_network() { docker network create "$NET" >/dev/null 2>&1 || true; }
+
 # start_server [docker run options...] starts bin and waits until it is healthy.
 start_server() {
-  docker network create "$NET" >/dev/null 2>&1 || true
+  create_network
   docker rm -f "$HOST" >/dev/null 2>&1
   docker run -d --name "$HOST" --network "$NET" "$@" \
     -e BIN_ROOT_ACCESS_KEY="$AK" -e BIN_ROOT_SECRET_KEY="$SK" "$IMAGE" "${SERVER_ARGS[@]}" >/dev/null || exit 1
