@@ -6,6 +6,8 @@
 //	.bin/lock      exclusive lock held while a process owns the directory
 //	.bin/meta.db   SQLite metadata (WAL mode, synchronous=FULL)
 //	.bin/tmp/      in-flight writes, renamed into blobs/ once durable
+//	.bin/quarantine/<day>/
+//	               blobs no metadata pointed at, kept for 30 days
 //	blobs/         object data, addressed by opaque blob IDs
 package storage
 

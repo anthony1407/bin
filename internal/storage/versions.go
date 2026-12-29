@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -214,6 +215,63 @@ func (s *Store) DeleteVersion(ctx context.Context, bucket, key, versionID string
 	return res, nil
 }
 
+// deleteBatch bounds how many keys share one transaction, so that a large
+// batch does not hold up other writers for long.
+const deleteBatch = 250
+
+// DeleteItem names an object, or one version of it, to delete.
+type DeleteItem struct {
+	Key       string
+	VersionID string // as in DeleteVersion
+}
+
+// DeleteOutcome is what happened to one DeleteItem.
+type DeleteOutcome struct {
+	DeleteResult
+	Err error
+}
+
+// DeleteVersions does what DeleteVersion does for each item, in order, with
+// a few disk writes for all of them instead of some for each. The outcomes
+// match the items. An invalid version ID fails only its item; a database
+// error fails the items that shared the transaction.
+func (s *Store) DeleteVersions(ctx context.Context, bucket string, items []DeleteItem) []DeleteOutcome {
+	out := make([]DeleteOutcome, len(items))
+	for start := 0; start < len(items); start += deleteBatch {
+		end := min(start+deleteBatch, len(items))
+		var dropped []string
+		err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			dropped = nil // a retried round starts over
+			bid, err := bucketID(ctx, tx, bucket)
+			if err != nil {
+				return err
+			}
+			for i := start; i < end; i++ {
+				it := items[i]
+				if it.VersionID != "" && !ValidVersionID(it.VersionID) {
+					out[i] = DeleteOutcome{Err: ErrInvalidVersion}
+					continue
+				}
+				res, blobs, err := s.deleteInTx(ctx, tx, bid, it.Key, it.VersionID)
+				if err != nil {
+					return err
+				}
+				out[i] = DeleteOutcome{DeleteResult: res}
+				dropped = append(dropped, blobs...)
+			}
+			return nil
+		})
+		if err != nil {
+			for i := start; i < end; i++ {
+				out[i] = DeleteOutcome{Err: err}
+			}
+			continue
+		}
+		s.collect(ctx, dropped...)
+	}
+	return out
+}
+
 func (s *Store) deleteInTx(ctx context.Context, tx *sql.Tx, bid int64, key, versionID string) (DeleteResult, []string, error) {
 	now := s.nowNanos()
 	if versionID != "" {
@@ -410,6 +468,25 @@ func (s *Store) ObjectVersions(ctx context.Context, bucket, key string, limit in
 // bucket's versioning: the data is gone for good. Purging a missing key
 // succeeds. It returns how many versions were removed.
 func (s *Store) PurgeKey(ctx context.Context, bucket, key string) (int, error) {
+	return s.purgeKeys(ctx, bucket, []string{key})
+}
+
+// PurgeKeys does what PurgeKey does for each key, with a few disk writes for
+// all of them. It returns how many keys were purged, also on error.
+func (s *Store) PurgeKeys(ctx context.Context, bucket string, keys []string) (int, error) {
+	done := 0
+	for chunk := range slices.Chunk(keys, deleteBatch) {
+		if _, err := s.purgeKeys(ctx, bucket, chunk); err != nil {
+			return done, err
+		}
+		done += len(chunk)
+	}
+	return done, nil
+}
+
+// purgeKeys purges the keys in one transaction and returns how many versions
+// were removed.
+func (s *Store) purgeKeys(ctx context.Context, bucket string, keys []string) (int, error) {
 	var dropped []string
 	n := 0
 	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -418,32 +495,21 @@ func (s *Store) PurgeKey(ctx context.Context, bucket, key string) (int, error) {
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT version_id FROM objects WHERE bucket_id = ? AND key = ?`, bid, key)
-		if err != nil {
-			return err
-		}
-		var versions []string
-		for rows.Next() {
-			var v string
-			if err := rows.Scan(&v); err != nil {
-				rows.Close()
+		for _, key := range keys {
+			versions, err := keyVersions(ctx, tx, bid, key)
+			if err != nil {
 				return err
 			}
-			versions = append(versions, v)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		now := s.nowNanos()
-		for _, v := range versions {
-			blobs, err := dropVersion(ctx, tx, bid, key, v, now)
-			if err != nil && !errors.Is(err, ErrNoSuchKey) {
-				return err
+			now := s.nowNanos()
+			for _, v := range versions {
+				blobs, err := dropVersion(ctx, tx, bid, key, v, now)
+				if err != nil && !errors.Is(err, ErrNoSuchKey) {
+					return err
+				}
+				dropped = append(dropped, blobs...)
 			}
-			dropped = append(dropped, blobs...)
+			n += len(versions)
 		}
-		n = len(versions)
 		return nil
 	})
 	if err != nil {
@@ -451,6 +517,24 @@ func (s *Store) PurgeKey(ctx context.Context, bucket, key string) (int, error) {
 	}
 	s.collect(ctx, dropped...)
 	return n, nil
+}
+
+// keyVersions returns the IDs of every version of a key.
+func keyVersions(ctx context.Context, tx *sql.Tx, bucketID int64, key string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT version_id FROM objects WHERE bucket_id = ? AND key = ?`, bucketID, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var versions []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		versions = append(versions, v)
+	}
+	return versions, rows.Err()
 }
 
 // PurgePrefix removes every version and delete marker of the keys starting

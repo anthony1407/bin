@@ -453,20 +453,14 @@ func (h *Handler) exportOne(ctx context.Context, client *minio.Client, id, bucke
 }
 
 // sendObject uploads one local object under the same key, verified against
-// its SHA-256 as it is read, keeping its content type and user metadata.
+// its SHA-256 as it is read, keeping its headers and user metadata.
 func (h *Handler) sendObject(ctx context.Context, client *minio.Client, bucket, key string) (int64, error) {
 	info, data, err := h.opts.Store.OpenObject(ctx, bucket, key)
 	if err != nil {
 		return 0, err
 	}
 	defer data.Close()
-	meta := map[string]string{}
-	for k, v := range info.UserMeta {
-		meta[k] = v
-	}
-	if _, err := client.PutObject(ctx, bucket, key, data.Verified(), info.Size, minio.PutObjectOptions{
-		ContentType: info.ContentType, UserMetadata: meta, PartSize: replicationPartSize,
-	}); err != nil {
+	if _, err := client.PutObject(ctx, bucket, key, data.Verified(), info.Size, remotePutOptions(info)); err != nil {
 		return 0, err
 	}
 	return info.Size, nil

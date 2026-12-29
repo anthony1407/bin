@@ -406,9 +406,14 @@ func (s *Store) dropUpload(ctx context.Context, tx *sql.Tx, uploadID string) ([]
 	return blobs, queueBlobs(ctx, tx, blobs, s.nowNanos())
 }
 
-// expireUploads aborts uploads started before cutoff and returns how many.
+// uploadIdle selects the uploads (?1: one ID, or "" for all) started before
+// ?2 and with no part uploaded since.
+const uploadIdle = `SELECT id FROM uploads WHERE (?1 = '' OR id = ?1) AND created_at < ?2
+	AND NOT EXISTS (SELECT 1 FROM upload_parts p WHERE p.upload_id = uploads.id AND p.modified_at >= ?2)`
+
+// expireUploads aborts uploads idle since before cutoff and returns how many.
 func (s *Store) expireUploads(ctx context.Context, cutoff time.Time) (int, error) {
-	rows, err := s.read.QueryContext(ctx, `SELECT id FROM uploads WHERE created_at < ?`, cutoff.UnixNano())
+	rows, err := s.read.QueryContext(ctx, uploadIdle, "", cutoff.UnixNano())
 	if err != nil {
 		return 0, err
 	}
@@ -422,18 +427,35 @@ func (s *Store) expireUploads(ctx context.Context, cutoff time.Time) (int, error
 		ids = append(ids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	expired := 0
 	for _, id := range ids {
 		var dropped []string
+		gone := false
 		if err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			var err error
+			dropped, gone = nil, false // a retried round starts over
+			var still string
+			err := tx.QueryRowContext(ctx, uploadIdle, id, cutoff.UnixNano()).Scan(&still)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil // a part arrived, or it ended, meanwhile
+			}
+			if err != nil {
+				return err
+			}
+			gone = true
 			dropped, err = s.dropUpload(ctx, tx, id)
 			return err
 		}); err != nil {
-			return 0, err
+			return expired, err
 		}
 		s.collect(ctx, dropped...)
+		if gone {
+			expired++
+		}
 	}
-	return len(ids), nil
+	return expired, nil
 }
 
 // CompletePart is one entry of a CompleteMultipartUpload request.

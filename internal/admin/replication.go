@@ -298,15 +298,7 @@ func (h *Handler) pushObject(ctx context.Context, client *minio.Client, rule sto
 		return "", 0, err
 	}
 	defer data.Close()
-	meta := map[string]string{}
-	for k, v := range info.UserMeta {
-		meta[k] = v
-	}
-	up, err := client.PutObject(ctx, rule.RemoteBucket, remoteKey, data.Verified(), info.Size, minio.PutObjectOptions{
-		ContentType:  info.ContentType,
-		UserMetadata: meta,
-		PartSize:     replicationPartSize,
-	})
+	up, err := client.PutObject(ctx, rule.RemoteBucket, remoteKey, data.Verified(), info.Size, remotePutOptions(info))
 	if err != nil {
 		return "", 0, err
 	}

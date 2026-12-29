@@ -323,16 +323,23 @@ func (h *Handler) deleteObjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bucket := r.PathValue("bucket")
-	deleted := 0
+	var trashed []string
+	var items []storage.DeleteItem
 	for _, k := range in.Keys {
-		var err error
 		if strings.HasPrefix(k, trashPrefix) {
-			_, err = h.opts.Store.PurgeKey(r.Context(), bucket, k)
+			trashed = append(trashed, k)
 		} else {
-			err = h.opts.Store.DeleteObject(r.Context(), bucket, k)
+			items = append(items, storage.DeleteItem{Key: k})
 		}
-		if err != nil {
-			h.storageError(w, r, err)
+	}
+	deleted, err := h.opts.Store.PurgeKeys(r.Context(), bucket, trashed)
+	if err != nil {
+		h.storageError(w, r, err)
+		return
+	}
+	for _, done := range h.opts.Store.DeleteVersions(r.Context(), bucket, items) {
+		if done.Err != nil {
+			h.storageError(w, r, done.Err)
 			return
 		}
 		deleted++

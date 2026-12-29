@@ -20,7 +20,7 @@ printf 'readme\n' >"$WORK/readme.txt"
 remote_aws s3 mb s3://photos >/dev/null
 remote_aws s3 mb s3://docs >/dev/null
 remote_aws s3 mb s3://taken >/dev/null
-remote_aws s3 cp /work/photo.jpg s3://photos/2026/photo.jpg --content-type image/jpeg --metadata camera=x100 >/dev/null
+remote_aws s3 cp /work/photo.jpg s3://photos/2026/photo.jpg --content-type image/jpeg --cache-control max-age=3600 --content-language es --metadata camera=x100 >/dev/null
 remote_aws s3 cp /work/readme.txt s3://docs/readme.txt --content-type text/plain >/dev/null
 check "remote has data" "photo.jpg" "$(remote_aws s3 ls --recursive s3://photos)"
 
@@ -39,7 +39,7 @@ check "endpoint with a path refused" '"error":"invalid_endpoint"' \
 api POST /buckets '{"name":"taken"}' >/dev/null
 START=$(api POST /import/start "{$REMOTE_JSON,\"buckets\":[\"photos\",\"docs\",\"taken\"]}")
 check "import started" "status=200" "$START"
-check "existing local bucket skipped" '"bucket":"taken","reason"' "$START"
+check "existing local bucket updated, not skipped" '"update":true' "$(grep -o '"bucket":"taken"[^}]*' <<<"$START")"
 
 # Wait for both jobs to finish.
 for _ in $(seq 1 30); do
@@ -55,6 +55,8 @@ aws_ s3 cp s3://photos/2026/photo.jpg /work/photo.copy >/dev/null
 check "content copied byte for byte" "SAME" "$(same photo.jpg photo.copy)"
 HEAD=$(aws_ s3api head-object --bucket photos --key 2026/photo.jpg)
 check "content type kept" '"ContentType": "image/jpeg"' "$HEAD"
+check "cache header kept" '"CacheControl": "max-age=3600"' "$HEAD"
+check "language header kept" '"ContentLanguage": "es"' "$HEAD"
 check "user metadata kept" '"camera": "x100"' "$HEAD"
 check "second bucket copied" "readme.txt" "$(aws_ s3 ls s3://docs)"
 check "import is in the audit log" '"action":"ImportBuckets"' "$(api GET '/audit?q=ImportBuckets')"

@@ -18,9 +18,14 @@ import (
 
 const s3NS = "http://s3.amazonaws.com/doc/2006-03-01/"
 
-// maxXMLBody bounds request bodies that are parsed as XML (tagging,
-// bucket configuration, multipart completion lists...).
-const maxXMLBody = 1 << 20
+// maxXMLBody bounds request bodies that are parsed as XML (tagging, bucket
+// configuration...). maxXMLList is for the two that carry long lists: a
+// completion with 10,000 parts and their checksums, and a delete of 1,000
+// keys of up to 1,024 bytes, each of which may take six in XML.
+const (
+	maxXMLBody = 1 << 20
+	maxXMLList = 8 << 20
+)
 
 // timeXML formats a timestamp the way S3 does in XML bodies.
 func timeXML(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
@@ -43,11 +48,16 @@ func writeXML(w http.ResponseWriter, status int, v any) error {
 // any x-amz-checksum-* header (or trailer) the client sent. It reports whether
 // the body was empty, leaving v untouched.
 func readXMLBody(r *http.Request, v any) (empty bool, err error) {
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxXMLBody+1))
+	return readXMLUpTo(r, v, maxXMLBody)
+}
+
+// readXMLUpTo is readXMLBody for bodies of up to limit bytes.
+func readXMLUpTo(r *http.Request, v any, limit int64) (empty bool, err error) {
+	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		return false, bodyError(err)
 	}
-	if len(data) > maxXMLBody {
+	if int64(len(data)) > limit {
 		return false, s3err.ErrMalformedXML.WithMessage("The XML you provided was larger than the maximum allowed size.")
 	}
 	if want := r.Header.Get("Content-Md5"); want != "" {
@@ -85,6 +95,20 @@ func readXMLBody(r *http.Request, v any) (empty bool, err error) {
 		return false, s3err.ErrMalformedXML
 	}
 	return false, nil
+}
+
+// appendElement decodes the element at start onto list, which may not grow
+// past limit: a few bytes of XML make a whole entry, so the size of the body
+// alone does not bound the memory a list takes.
+func appendElement[T any](d *xml.Decoder, start xml.StartElement, list []T, limit int) ([]T, error) {
+	if len(list) == limit {
+		return list, s3err.ErrMalformedXML
+	}
+	var e T
+	if err := d.DecodeElement(&e, &start); err != nil {
+		return list, err
+	}
+	return append(list, e), nil
 }
 
 // s3Namespace is the XML namespace of S3 bodies.

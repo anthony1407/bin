@@ -17,6 +17,10 @@ import (
 // MaxKeyLength is the longest object key S3 accepts, in bytes.
 const MaxKeyLength = 1024
 
+// StoredHeaders are the standard headers S3 stores with an object and returns
+// on GET and HEAD: the names used in ObjectInfo.Headers.
+var StoredHeaders = []string{"Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires"}
+
 // ObjectInfo describes one version of an object, usually the current one.
 type ObjectInfo struct {
 	Bucket       string
@@ -28,7 +32,7 @@ type ObjectInfo struct {
 	ETag         string // unquoted; "<md5>-<n>" for multipart objects
 	SHA256       []byte // whole-object hash; nil for multipart objects (see parts)
 	ContentType  string
-	Headers      map[string]string // Cache-Control, Content-Disposition, Content-Encoding, Content-Language, Expires
+	Headers      map[string]string // by the names of StoredHeaders
 	UserMeta     map[string]string // lower-case names, without the x-amz-meta- prefix
 	Checksums    map[checksum.Algorithm]string
 	ChecksumType string

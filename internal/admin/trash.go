@@ -194,20 +194,20 @@ func (h *Handler) purgeTrash(ctx context.Context, now time.Time) (int, error) {
 		if err != nil {
 			return total, err
 		}
-		n := 0
+		var expired []string
 		for _, o := range objs {
-			if o.ModTime.After(cutoff) {
-				continue
+			if !o.ModTime.After(cutoff) {
+				expired = append(expired, o.Key)
 			}
-			if _, err := h.opts.Store.PurgeKey(ctx, b.Name, o.Key); err != nil {
-				return total, err
-			}
-			n++
 		}
+		n, err := h.opts.Store.PurgeKeys(ctx, b.Name, expired)
 		if n > 0 {
 			h.opts.Log.Info("trash: expired files deleted", "bucket", b.Name, "deleted", n, "days", b.TrashDays)
 		}
 		total += n
+		if err != nil {
+			return total, err
+		}
 	}
 	return total, nil
 }

@@ -28,10 +28,6 @@ const (
 	defaultContentType = "binary/octet-stream"
 )
 
-// storedHeaders are the standard headers S3 stores with an object and returns
-// on GET and HEAD.
-var storedHeaders = []string{"Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires"}
-
 // unsupportedPutHeaders name features bin does not implement; accepting them
 // silently would mislead the client into thinking they took effect.
 var unsupportedPutHeaders = []string{
@@ -50,7 +46,7 @@ func objectMetadata(r *http.Request) (contentType string, headers, meta map[stri
 		contentType = defaultContentType
 	}
 	headers = map[string]string{}
-	for _, h := range storedHeaders {
+	for _, h := range storage.StoredHeaders {
 		if v := r.Header.Get(h); v != "" {
 			headers[h] = v
 		}

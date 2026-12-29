@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"bin/internal/checksum"
 )
@@ -298,6 +299,7 @@ func TestRecoverAfterCrash(t *testing.T) {
 	orphan := newBlobID()
 	s.mkdirDurable(filepath.Dir(s.blobPath(orphan)))
 	os.WriteFile(s.blobPath(orphan), []byte("orphan"), 0o640)
+	day := s.now().UTC().Format(time.DateOnly)
 	// 3. a replaced blob queued for deletion but never deleted
 	queued := newBlobID()
 	s.mkdirDurable(filepath.Dir(s.blobPath(queued)))
@@ -311,6 +313,13 @@ func TestRecoverAfterCrash(t *testing.T) {
 		if _, err := os.Stat(s2.blobPath(id)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("blob %s survived recovery", id)
 		}
+	}
+	// The unreferenced one is set aside, not deleted; the queued one is gone.
+	if b, err := os.ReadFile(filepath.Join(dir, ".bin", "quarantine", day, orphan)); string(b) != "orphan" {
+		t.Errorf("orphan not in quarantine: %q %v", b, err)
+	}
+	if n := countFiles(t, filepath.Join(dir, ".bin", "quarantine")); n != 1 {
+		t.Errorf("%d files in quarantine, want 1", n)
 	}
 	if n := countFiles(t, filepath.Join(dir, ".bin", "tmp")); n != 0 {
 		t.Errorf("%d temp files survived recovery", n)

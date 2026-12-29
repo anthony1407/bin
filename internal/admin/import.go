@@ -379,6 +379,9 @@ var importTransport = func() *http.Transport {
 	// A remote that accepts the connection but never answers must not hold a
 	// job (or an import slot) forever.
 	t.ResponseHeaderTimeout = time.Minute
+	// Otherwise objects stored with Content-Encoding: gzip arrive already
+	// decompressed: other bytes, and another size, than the remote's.
+	t.DisableCompression = true
 	return t
 }()
 
@@ -727,14 +730,14 @@ func (h *Handler) unchangedHere(ctx context.Context, bucket string, obj minio.Ob
 	return local.ETag == strings.Trim(obj.ETag, `"`) || !local.ModTime.Before(obj.LastModified)
 }
 
-// importObject copies one object, keeping its content type and user metadata.
+// importObject copies one object, keeping its headers and user metadata.
 func (h *Handler) importObject(ctx context.Context, client *minio.Client, bucket string, obj minio.ObjectInfo) (int64, error) {
 	info, _, err := h.copyFromRemote(ctx, client, bucket, obj.Key, bucket, obj.Key)
 	return info.Size, err
 }
 
 // copyFromRemote copies remoteBucket/remoteKey into localBucket/localKey,
-// keeping the content type and user metadata. It returns the stored object
+// keeping the content type, standard headers and user metadata. It returns the stored object
 // and the remote ETag of what it read.
 func (h *Handler) copyFromRemote(ctx context.Context, client *minio.Client, remoteBucket, remoteKey, localBucket, localKey string) (storage.ObjectInfo, string, error) {
 	src, err := client.GetObject(ctx, remoteBucket, remoteKey, minio.GetObjectOptions{})
@@ -761,6 +764,7 @@ func (h *Handler) copyFromRemote(ctx context.Context, client *minio.Client, remo
 	}
 	info, err := h.opts.Store.PutObject(ctx, localBucket, localKey, src, stat.Size, storage.PutOptions{
 		ContentType: contentType,
+		Headers:     headersFromRemote(stat.Headers),
 		UserMeta:    meta,
 	})
 	if err != nil {

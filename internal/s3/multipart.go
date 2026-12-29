@@ -183,11 +183,20 @@ func (h *Handler) uploadPartCopy(w http.ResponseWriter, r *http.Request, req Req
 }
 
 type completeMultipartUpload struct {
-	Parts []struct {
-		PartNumber int    `xml:"PartNumber"`
-		ETag       string `xml:"ETag"`
-		checksumFieldsXML
-	} `xml:"Part"`
+	Parts completedParts `xml:"Part"`
+}
+
+type completedPart struct {
+	PartNumber int    `xml:"PartNumber"`
+	ETag       string `xml:"ETag"`
+	checksumFieldsXML
+}
+
+type completedParts []completedPart
+
+func (l *completedParts) UnmarshalXML(d *xml.Decoder, start xml.StartElement) (err error) {
+	*l, err = appendElement(d, start, *l, storage.MaxPartNumber)
+	return err
 }
 
 type completeMultipartUploadResult struct {
@@ -202,7 +211,7 @@ type completeMultipartUploadResult struct {
 
 func (h *Handler) completeMultipartUpload(w http.ResponseWriter, r *http.Request, req Request) error {
 	var in completeMultipartUpload
-	empty, err := readXMLBody(r, &in)
+	empty, err := readXMLUpTo(r, &in, maxXMLList)
 	if err != nil {
 		return err
 	}
@@ -395,12 +404,24 @@ func (h *Handler) listMultipartUploads(w http.ResponseWriter, r *http.Request, r
 
 // --- DeleteObjects ---------------------------------------------------------------
 
+// maxDeleteKeys is how many keys or versions one DeleteObjects may name.
+const maxDeleteKeys = 1000
+
 type deleteRequest struct {
-	Quiet   bool `xml:"Quiet"`
-	Objects []struct {
-		Key       string `xml:"Key"`
-		VersionID string `xml:"VersionId"`
-	} `xml:"Object"`
+	Quiet   bool           `xml:"Quiet"`
+	Objects deletedObjects `xml:"Object"`
+}
+
+type deletedObject struct {
+	Key       string `xml:"Key"`
+	VersionID string `xml:"VersionId"`
+}
+
+type deletedObjects []deletedObject
+
+func (l *deletedObjects) UnmarshalXML(d *xml.Decoder, start xml.StartElement) (err error) {
+	*l, err = appendElement(d, start, *l, maxDeleteKeys)
+	return err
 }
 
 type deletedXML struct {
@@ -423,28 +444,35 @@ type deleteResult struct {
 	Errors  []deleteErrorXML `xml:"Error"`
 }
 
-// deleteObjects deletes up to 1000 keys or versions in one request, reporting
+// deleteObjects deletes up to maxDeleteKeys keys or versions in one request, reporting
 // each outcome. A key that does not exist counts as deleted, as with
 // DeleteObject.
 func (h *Handler) deleteObjects(w http.ResponseWriter, r *http.Request, req Request) error {
 	var in deleteRequest
-	empty, err := readXMLBody(r, &in)
+	empty, err := readXMLUpTo(r, &in, maxXMLList)
 	if err != nil {
 		return err
 	}
-	if empty || len(in.Objects) == 0 || len(in.Objects) > 1000 {
+	if empty || len(in.Objects) == 0 {
 		return s3err.ErrMalformedXML
 	}
 	if _, err := h.opts.Store.GetBucket(r.Context(), req.Bucket); err != nil {
 		return storageError(err)
 	}
+	items := make([]storage.DeleteItem, len(in.Objects))
+	for i, o := range in.Objects {
+		items[i] = storage.DeleteItem(o)
+	}
 	var res deleteResult
-	for _, o := range in.Objects {
-		done, err := h.opts.Store.DeleteVersion(r.Context(), req.Bucket, o.Key, o.VersionID)
-		if err != nil {
-			apiErr, ok := storageError(err).(*s3err.Error)
+	var failure error // the last one that is not the client's
+	failed := 0
+	for i, done := range h.opts.Store.DeleteVersions(r.Context(), req.Bucket, items) {
+		o := in.Objects[i]
+		if done.Err != nil {
+			apiErr, ok := storageError(done.Err).(*s3err.Error)
 			if !ok {
-				h.opts.Log.Error("delete object failed", "bucket", req.Bucket, "key", o.Key, "err", err)
+				failure = done.Err
+				failed++
 				apiErr = s3err.ErrInternalError
 			}
 			res.Errors = append(res.Errors, deleteErrorXML{Key: o.Key, VersionID: o.VersionID, Code: apiErr.Code, Message: apiErr.Message})
@@ -458,6 +486,9 @@ func (h *Handler) deleteObjects(w http.ResponseWriter, r *http.Request, req Requ
 			d.DeleteMarkerVersionID = done.VersionID
 		}
 		res.Deleted = append(res.Deleted, d)
+	}
+	if failed > 0 { // one line: the keys that shared a transaction fail together
+		h.opts.Log.Error("delete objects failed", "bucket", req.Bucket, "failed", failed, "keys", len(items), "err", failure)
 	}
 	return writeXML(w, http.StatusOK, res)
 }

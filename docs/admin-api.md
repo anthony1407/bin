@@ -285,8 +285,10 @@ The secret is stored encrypted and never returned.
 
 Each run lists both sides and compares them with what the rule copied last
 time, per object (the ETags on both sides), so unchanged objects are skipped
-even when the two servers compute ETags differently. Pushed objects keep
-their content type and user metadata; up to 64 MiB they go in one request.
+even when the two servers compute ETags differently. Copied
+objects keep their content type, `Cache-Control`, `Content-Disposition`,
+`Content-Encoding`, `Content-Language`, `Expires` (a push leaves it out if it
+is not a date) and user metadata; pushes of up to 64 MiB go in one request.
 With `mirrorDeletes`, an object the source no longer has is removed from the
 destination only if the rule copied it and nobody changed it since. Changing
 what a rule copies (direction, buckets, prefixes, endpoint) makes it compare
@@ -322,10 +324,11 @@ passed through: the answer says only whether the credentials, the region or
 the connection failed.
 
 Each selected bucket is created locally and copied once, two buckets at a
-time, keeping content types and user metadata. Buckets that already exist
-locally are skipped. A job that copies nothing removes the bucket it
-created. A job is
-`{"jobId","bucket","endpoint","state","copied","failed","bytes","error"?,"startedAt","finishedAt"?}`
+time, keeping the same headers and user metadata as replication. In a bucket that already
+exists locally only new and changed files are copied, and its settings are
+kept (`update` is then true, and `unchanged` counts the other files). A job
+that copies nothing removes the bucket it created. A job is
+`{"jobId","bucket","endpoint","state","copied","failed","update","unchanged","bytes","error"?,"startedAt","finishedAt"?}`
 with `state` one of `queued`, `running`, `done`, `failed`, `canceled`.
 
 Jobs are kept in the database, so the history outlives a restart: the newest

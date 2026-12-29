@@ -273,6 +273,38 @@ func TestMultipartNoLeakedBlobs(t *testing.T) {
 	}
 }
 
+// An upload expires after a week without activity, not a week after it began.
+func TestUploadExpiryCountsFromLastPart(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, t.TempDir())
+	mustCreate(t, s, "expiry")
+	start := time.Now()
+	at := start
+	s.now = func() time.Time { return at }
+	active, _ := s.CreateUpload(ctx, "expiry", "active", UploadOptions{})
+	idle, _ := s.CreateUpload(ctx, "expiry", "idle", UploadOptions{})
+	s.CreateUpload(ctx, "expiry", "empty", UploadOptions{})
+	putPart(t, s, "expiry", "active", active.ID, 1, randomBytes(1, 10))
+	putPart(t, s, "expiry", "idle", idle.ID, 1, randomBytes(2, 10))
+	at = start.Add(6 * 24 * time.Hour)
+	putPart(t, s, "expiry", "active", active.ID, 2, randomBytes(3, 10))
+
+	at = start.Add(8 * 24 * time.Hour)
+	if n, err := s.expireUploads(ctx, at.Add(-UploadExpiry)); err != nil || n != 2 {
+		t.Errorf("expired %d (%v), want the idle and the empty one", n, err)
+	}
+	if _, _, _, err := s.ListParts(ctx, "expiry", "active", active.ID, 0, 10); err != nil {
+		t.Errorf("active upload: %v", err)
+	}
+	if _, _, _, err := s.ListParts(ctx, "expiry", "idle", idle.ID, 0, 10); !errors.Is(err, ErrNoSuchUpload) {
+		t.Errorf("idle upload: %v", err)
+	}
+	at = start.Add(14 * 24 * time.Hour)
+	if n, err := s.expireUploads(ctx, at.Add(-UploadExpiry)); err != nil || n != 1 {
+		t.Errorf("later expired %d (%v), want the active one", n, err)
+	}
+}
+
 // A reader keeps its data even if the object is overwritten mid-read; the old
 // blobs are deleted once it closes.
 func TestReaderSurvivesOverwrite(t *testing.T) {

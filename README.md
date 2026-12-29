@@ -233,6 +233,14 @@ the access keys stored in the database cannot be decrypted. Alternatively, set
 `BIN_MASTER_KEY` yourself and keep it in a secrets manager. Stop the container
 (or take a volume snapshot) while copying, so files and metadata match.
 
+At startup, data files that the metadata does not know are moved to
+`.bin/quarantine/<day>/` and deleted 30 days later; the log says how many. They
+are usually uploads cut short by a crash. But if you put an older
+`.bin/meta.db` in place, they include everything written since that copy: stop
+the server, put the right `meta.db` back, and the next start returns them to
+their place. The folder counts towards disk use. If you are sure you do not
+need it, you can delete it at any time.
+
 ### Integrity
 
 Full downloads are checked against the stored SHA-256 and abort on mismatch.

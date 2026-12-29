@@ -3,6 +3,7 @@ package s3
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -232,5 +233,37 @@ func TestE2EDeleteObjects(t *testing.T) {
 	})
 	if err != nil || len(quiet.Deleted) != 0 || len(quiet.Errors) != 0 {
 		t.Errorf("quiet: %+v, %v", quiet, err)
+	}
+}
+
+// The longest request S3 allows: 1000 keys of 1024 bytes that XML escapes.
+func TestE2EDeleteObjectsLongKeys(t *testing.T) {
+	ctx := context.Background()
+	c := newE2E(t)
+	mustBucket(t, c, "bulk")
+	var ids []types.ObjectIdentifier
+	for i := range 1000 {
+		ids = append(ids, types.ObjectIdentifier{Key: aws.String(fmt.Sprintf("%04d", i) + strings.Repeat("&", 1020))})
+	}
+	for _, i := range []int{0, 999} {
+		if _, err := c.PutObject(ctx, &awss3.PutObjectInput{Bucket: aws.String("bulk"), Key: ids[i].Key, Body: strings.NewReader("x")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := c.DeleteObjects(ctx, &awss3.DeleteObjectsInput{Bucket: aws.String("bulk"), Delete: &types.Delete{Objects: ids}})
+	if err != nil || len(out.Deleted) != 1000 || len(out.Errors) != 0 {
+		t.Fatalf("delete: %v", err)
+	}
+	for i, d := range out.Deleted {
+		if aws.ToString(d.Key) != *ids[i].Key {
+			t.Fatalf("outcome %d is for another key", i)
+		}
+	}
+	if list, _ := c.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{Bucket: aws.String("bulk")}); len(list.Contents) != 0 {
+		t.Errorf("%d objects left", len(list.Contents))
+	}
+	ids = append(ids, types.ObjectIdentifier{Key: aws.String("one more")})
+	if _, err := c.DeleteObjects(ctx, &awss3.DeleteObjectsInput{Bucket: aws.String("bulk"), Delete: &types.Delete{Objects: ids}}); err == nil {
+		t.Error("1001 keys accepted")
 	}
 }
