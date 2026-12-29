@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { CircleAlert, CircleCheck, Eye, EyeOff, X } from "lucide-react";
+import { showDialog } from "../lib/dialog";
 import { copyText } from "../lib/clipboard";
 
 export function cx(...parts: (string | false | null | undefined)[]) {
@@ -141,6 +142,7 @@ export function Input({ className, mono, id, ...rest }: ComponentProps<"input"> 
     <input
       {...rest}
       id={id ?? autoId}
+      data-autofocus={rest.autoFocus ? "" : undefined} // for showDialog
       className={cx(
         // Full width unless the caller sets one (two width classes would conflict).
         !/(^|\s)w-/.test(className ?? "") && "w-full",
@@ -307,7 +309,7 @@ export function Modal({
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
-    if (open && !d.open) d.showModal();
+    if (open && !d.open) showDialog(d);
     if (!open && d.open) d.close();
   }, [open]);
   return (
@@ -324,7 +326,7 @@ export function Modal({
         // Browsers may close it anyway (a repeated Esc); reopen if the owner
         // still wants it open, so the state and the screen agree.
         setTimeout(() => {
-          if (openRef.current && ref.current && !ref.current.open) ref.current.showModal();
+          if (openRef.current && ref.current && !ref.current.open) showDialog(ref.current);
         });
       }}
       onClick={(e) => e.target === ref.current && !keepOpen && onClose()}

@@ -219,6 +219,7 @@ function KeyForm({ draft, setDraft, buckets }: { draft: Draft; setDraft: (d: Dra
       {/* 3. Name */}
       <Field label="Name">
         <Input
+          autoFocus
           value={draft.name}
           onChange={(e) => setDraft({ ...draft, name: e.target.value })}
           placeholder="Enter a name"

@@ -869,6 +869,7 @@ export function UsersPage() {
           <div className="space-y-4">
             <Field label="User Name" required error={editNameError}>
               <Input
+                autoFocus
                 value={editName}
                 aria-invalid={!!editNameError}
                 onChange={(e) => {

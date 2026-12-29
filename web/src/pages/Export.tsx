@@ -324,6 +324,7 @@ function ExportModal({ target: edited, onClose }: { target: ExportTarget | null;
             </label>
             <Input
               id="export-name"
+              autoFocus
               autoComplete="off"
               value={name}
               onChange={(e) => setName(e.target.value)}

@@ -472,6 +472,7 @@ export function ReplicationPage() {
               </label>
               <Input
                 id="import-name"
+                autoFocus
                 autoComplete="off"
                 value={importName}
                 onChange={(e) => {

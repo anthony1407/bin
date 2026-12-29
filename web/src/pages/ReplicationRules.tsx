@@ -422,7 +422,7 @@ function RuleForm({
         </div>
 
         <Field label="Rule name" required error={errors.name}>
-          <Input value={form.name} aria-invalid={!!errors.name} onChange={(e) => set("name", e.target.value)} placeholder="e.g. Offsite backup to R2" />
+          <Input autoFocus value={form.name} aria-invalid={!!errors.name} onChange={(e) => set("name", e.target.value)} placeholder="e.g. Offsite backup to R2" />
         </Field>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
