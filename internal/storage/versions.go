@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 )
 
 // Bucket versioning states, as S3 names them. A bucket that never had
@@ -459,7 +460,7 @@ func (s *Store) PurgePrefix(ctx context.Context, bucket, prefix string) (int, er
 	total := 0
 	// The upper bound ends each batch's scan at the end of the prefix rather
 	// than the end of the bucket (keys continuing it with U+10FFFF excepted,
-	// as in PrefixUsage).
+	// as in PrefixUsage). substr counts characters, not bytes.
 	bound, bounds := "", []any{prefix}
 	if prefix != "" {
 		bound, bounds = "AND key < ?", append(bounds, prefix+maxRune)
@@ -469,7 +470,7 @@ func (s *Store) PurgePrefix(ctx context.Context, bucket, prefix string) (int, er
 		if err != nil {
 			return total, err
 		}
-		args := append(append([]any{bid}, bounds...), len(prefix), prefix)
+		args := append(append([]any{bid}, bounds...), utf8.RuneCountInString(prefix), prefix)
 		rows, err := s.read.QueryContext(ctx, `SELECT key, version_id FROM objects
 			WHERE bucket_id = ? AND key >= ? `+bound+` AND substr(key, 1, ?) = ? LIMIT 500`, args...)
 		if err != nil {

@@ -27,7 +27,9 @@ access, existing or not.
 
 After 10 failed attempts within 15 minutes on one account (password, code or
 secret key), that account answers `429` with `Retry-After` whatever IP the
-attempts come from, on top of the per-IP limit.
+attempts come from, on top of the per-IP limit. For root the account limit is
+100, so that no single address can lock it. Signing in forgives the earlier
+failures on that same account only.
 
 A user session ends at once when its key is disabled, expires, is deleted or
 loses its console password. Console passwords are stored as argon2id hashes,
@@ -133,6 +135,7 @@ Object keys travel in the `key` query parameter (URL-encoded).
 | `PUT /api/v1/buckets/{bucket}/upload?key=` | raw body, `Content-Length` required, up to 5 GiB | `201` object |
 | `POST /api/v1/buckets/{bucket}/folders` | `{"prefix"}` | `201`; creates the empty `prefix/` object |
 | `DELETE /api/v1/buckets/{bucket}/objects` | `{"keys": [...], "prefixes": [...]}` | `{"deleted": n}`; in a versioned bucket each delete adds a delete marker and keeps the versions |
+| `POST /api/v1/buckets/{bucket}/copy` | `{"keys": [...], "prefixes": [...], "targetBucket"?, "targetPrefix"?, "move"?, "replace"?}` | `{"copied": n, "trashed": n}`; copies or moves files and folders into `targetPrefix`. `409 target_exists` with `{"conflicts": [up to 20 keys], "more"}` if files there would be replaced, unless `replace` is true; `409 duplicate_target` if two items would land on the same key. Nothing is transferred on a `409` |
 | `POST /api/v1/buckets/{bucket}/share` | `{"key", "expiresIn": seconds, "download": bool}` | `{"id", "url", "expiresAt"}` |
 | `GET /api/v1/buckets/{bucket}/shares?key=` | | `{"links": [{"id","url","download","createdBy","createdAt","expiresAt"}]}`: the object's live links, longest-lived first |
 | `DELETE /api/v1/shares/{id}` | | `204`; that link stops working at once, the others keep working |

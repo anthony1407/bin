@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -353,7 +354,7 @@ func (s *Store) SearchObjects(ctx context.Context, bucket, prefix, term string, 
 	}
 	// The upper bound ends the scan at the end of the folder instead of the
 	// end of the bucket (as PrefixUsage, keys continuing the prefix with
-	// U+10FFFF fall outside it).
+	// U+10FFFF fall outside it). substr counts characters, not bytes.
 	bound, args := "", []any{bid, prefix}
 	if prefix != "" {
 		bound, args = "AND key < ?", append(args, prefix+maxRune)
@@ -361,7 +362,7 @@ func (s *Store) SearchObjects(ctx context.Context, bucket, prefix, term string, 
 	rows, err := s.read.QueryContext(ctx, `SELECT key, size, etag, modified_at FROM objects
 		WHERE bucket_id = ? AND is_latest = 1 AND delete_marker = 0
 		  AND key >= ? `+bound+` AND substr(key, 1, ?) = ? AND instr(lower(key), lower(?)) > 0
-		ORDER BY key LIMIT ?`, append(args, len(prefix), prefix, term, limit)...)
+		ORDER BY key LIMIT ?`, append(args, utf8.RuneCountInString(prefix), prefix, term, limit)...)
 	if err != nil {
 		return nil, err
 	}

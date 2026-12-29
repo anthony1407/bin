@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"testing"
 )
@@ -187,5 +188,93 @@ func TestZipDownload(t *testing.T) {
 	}
 	if code := e.call("GET", "/api/v1/zip/nope", nil, nil); code != 404 {
 		t.Errorf("unknown ticket: %d", code)
+	}
+}
+
+// A copy or move never replaces a file without being told to, and never
+// drops one of the selected files on another.
+func TestTransferDoesNotLoseFiles(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	e.call("POST", "/api/v1/buckets", map[string]string{"name": "work"}, nil)
+	e.call("POST", "/api/v1/buckets", map[string]string{"name": "other"}, nil)
+	upload := func(bucket, key, body string) {
+		t.Helper()
+		if code := e.call("PUT", "/api/v1/buckets/"+bucket+"/upload?key="+url.QueryEscape(key), body, nil); code >= 300 {
+			t.Fatalf("upload %s: %d", key, code)
+		}
+	}
+	size := func(bucket, key string) int64 {
+		var o struct{ Size int64 }
+		if e.call("GET", "/api/v1/buckets/"+bucket+"/object?key="+url.QueryEscape(key), nil, &o) != 200 {
+			return -1
+		}
+		return o.Size
+	}
+	transfer := func(req map[string]any) (int, transferConflict) {
+		var out transferConflict
+		return e.call("POST", "/api/v1/buckets/work/copy", req, &out), out
+	}
+
+	upload("work", "a/report.txt", "1")
+	upload("work", "b/report.txt", "22")
+	upload("work", "done/report.txt", "333")
+	upload("other", "report.txt", "4444")
+
+	for name, req := range map[string]map[string]any{
+		"move":                   {"keys": []string{"a/report.txt"}, "targetPrefix": "done", "move": true},
+		"copy":                   {"keys": []string{"a/report.txt"}, "targetPrefix": "done"},
+		"move to another bucket": {"keys": []string{"a/report.txt"}, "targetBucket": "other", "move": true},
+	} {
+		code, out := transfer(req)
+		if code != 409 || out.Error != "target_exists" || len(out.Conflicts) != 1 || out.More {
+			t.Errorf("%s over an existing file: %d %+v", name, code, out)
+		}
+	}
+	for _, replace := range []bool{false, true} { // the same name twice is refused either way
+		code, out := transfer(map[string]any{"keys": []string{"a/report.txt", "b/report.txt"}, "targetPrefix": "new", "move": true, "replace": replace})
+		if code != 409 || out.Error != "duplicate_target" {
+			t.Errorf("two files with one name, replace=%v: %d %+v", replace, code, out)
+		}
+	}
+	for key, want := range map[string]int64{"a/report.txt": 1, "b/report.txt": 2, "done/report.txt": 3, "new/report.txt": -1} {
+		if got := size("work", key); got != want {
+			t.Errorf("%s after refused transfers: size %d, want %d", key, got, want)
+		}
+	}
+	if size("other", "report.txt") != 4 {
+		t.Error("other/report.txt changed")
+	}
+
+	if code, out := transfer(map[string]any{"keys": []string{"a/report.txt"}, "targetPrefix": "done", "move": true, "replace": true}); code != 200 {
+		t.Fatalf("confirmed move: %d %+v", code, out)
+	}
+	if size("work", "done/report.txt") != 1 || size("work", "a/report.txt") != -1 {
+		t.Error("confirmed move did not replace the file")
+	}
+
+	// Moving in/in/ up to in/ would put in/in/in/x where in/in/x still is.
+	upload("work", "in/in/x", "1")
+	upload("work", "in/in/in/x", "22")
+	if code, out := transfer(map[string]any{"prefixes": []string{"in/in/"}, "move": true, "replace": true}); code != 409 || out.Error != "duplicate_target" {
+		t.Errorf("overlapping move: %d %+v", code, out)
+	}
+	if size("work", "in/in/x") != 1 || size("work", "in/in/in/x") != 2 {
+		t.Error("overlapping move lost a file")
+	}
+
+	// Folders merge: their markers are not files to replace.
+	for _, f := range []string{"src/pics", "dst/pics"} {
+		if code := e.call("POST", "/api/v1/buckets/work/folders", map[string]string{"prefix": f}, nil); code >= 300 {
+			t.Fatalf("folder %s: %d", f, code)
+		}
+	}
+	upload("work", "src/pics/1.png", "1")
+	upload("work", "dst/pics/2.png", "2")
+	if code, out := transfer(map[string]any{"prefixes": []string{"src/pics/"}, "targetPrefix": "dst", "move": true}); code != 200 {
+		t.Errorf("merging folders: %d %+v", code, out)
+	}
+	if size("work", "dst/pics/1.png") != 1 || size("work", "dst/pics/2.png") != 1 {
+		t.Error("merged folder misses files")
 	}
 }

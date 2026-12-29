@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -176,9 +175,7 @@ func (h *Handler) loginLDAP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if wait := h.limiter.blocked(ip); wait > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		writeError(w, http.StatusTooManyRequests, "too_many_attempts", "Too many failed sign-in attempts. Try again later.")
+	if mustWait(w, h.limiter.blocked(ip), tooManySignIns) {
 		return
 	}
 	var in struct {
@@ -199,10 +196,15 @@ func (h *Handler) loginLDAP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "ldap_disabled", "LDAP sign-in is not configured.")
 		return
 	}
+	try := h.limiter.begin("ldap:" + truncate(in.Username, 256))
+	defer try.cancel()
+	if mustWait(w, try.reserve(ip, maxLoginFailures), tooManySignIns) {
+		return
+	}
 	userDN, err := h.ldapAuthenticate(c, in.Username, in.Password)
 	switch {
 	case errors.Is(err, errLDAPCredentials):
-		h.limiter.fail(ip)
+		try.failed()
 		server.Annotate(r.Context(), slog.String("login", "failed"))
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "Wrong username or password.")
 		return
@@ -215,7 +217,7 @@ func (h *Handler) loginLDAP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "ldap_unreachable", "The directory server cannot be reached or refused the lookup account.")
 		return
 	}
-	h.limiter.reset(ip)
+	try.succeeded()
 	sess, err := h.startSession(w, r, "ldap:"+in.Username, "")
 	if err != nil {
 		h.storageError(w, r, err)

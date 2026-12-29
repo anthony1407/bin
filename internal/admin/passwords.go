@@ -3,7 +3,6 @@ package admin
 import (
 	"crypto/subtle"
 	"net/http"
-	"strconv"
 
 	"bin/internal/auth"
 	"bin/internal/storage"
@@ -51,9 +50,7 @@ func (h *Handler) activateConsole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if wait := h.limiter.blocked(ip); wait > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		writeError(w, http.StatusTooManyRequests, "too_many_attempts", "Too many failed sign-in attempts. Try again later.")
+	if mustWait(w, h.limiter.blocked(ip), tooManySignIns) {
 		return
 	}
 	var in struct {
@@ -67,8 +64,13 @@ func (h *Handler) activateConsole(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	try := h.limiter.begin("")
+	defer try.cancel()
+	if mustWait(w, try.reserve(ip, maxLoginFailures), tooManySignIns) {
+		return
+	}
 	k, ok := h.consoleKey(r.Context(), in.AccessKey)
-	if ok && h.accountBlocked(w, k.AccessKey) {
+	if ok && mustWait(w, try.reserveAccount(k.AccessKey, maxLoginFailures), tooManyOnAccount) {
 		return
 	}
 	secret := ""
@@ -77,10 +79,7 @@ func (h *Handler) activateConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok || subtle.ConstantTimeCompare([]byte(secret), []byte(in.SecretKey)) != 1 {
 		setAuditActor(r, "(unknown)")
-		h.limiter.fail(ip)
-		if k.AccessKey != "" {
-			h.limiter.fail(accountLimit(k.AccessKey))
-		}
+		try.failed()
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "Wrong access key or secret key.")
 		return
 	}
@@ -89,10 +88,10 @@ func (h *Handler) activateConsole(w http.ResponseWriter, r *http.Request) {
 		writePasswordError(w, err)
 		return
 	}
-	if !h.checkSecondFactor(w, r, ip, k, in.TOTP) {
+	if !h.checkSecondFactor(w, r, try, k, in.TOTP) {
 		return
 	}
-	h.limiter.reset(ip)
+	try.succeeded()
 	if err := h.setPassword(r, k.AccessKey, in.Password, ""); err != nil {
 		h.storageError(w, r, err)
 		return
@@ -117,9 +116,7 @@ func (h *Handler) changeOwnPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if wait := h.limiter.blocked(ip); wait > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		writeError(w, http.StatusTooManyRequests, "too_many_attempts", "Too many failed attempts. Try again later.")
+	if mustWait(w, h.limiter.blocked(ip), tooManySignIns) {
 		return
 	}
 	var in struct {
@@ -134,17 +131,18 @@ func (h *Handler) changeOwnPassword(w http.ResponseWriter, r *http.Request) {
 		h.storageError(w, r, err)
 		return
 	}
-	if h.accountBlocked(w, k.AccessKey) {
+	try := h.limiter.begin("")
+	defer try.cancel()
+	if mustWait(w, try.reserve(ip, maxLoginFailures), tooManySignIns) ||
+		mustWait(w, try.reserveAccount(k.AccessKey, maxLoginFailures), tooManyOnAccount) {
 		return
 	}
 	if !auth.CheckPassword(k.PasswordHash, in.CurrentPassword) {
-		h.limiter.fail(ip)
-		h.limiter.fail(accountLimit(k.AccessKey))
+		try.failed()
 		writeFieldError(w, "invalid_credentials", "currentPassword", "The current password is wrong.")
 		return
 	}
-	h.limiter.reset(ip)
-	h.limiter.reset(accountLimit(k.AccessKey))
+	try.succeeded()
 	if err := auth.CheckPasswordPolicy(in.Password); err != nil {
 		writePasswordError(w, err)
 		return

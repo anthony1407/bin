@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 )
 
 // TrashPrefix is where the console's trash keeps deleted objects in each
@@ -88,4 +89,41 @@ func (s *Store) RenameObjects(ctx context.Context, bucket string, renames []Rena
 		s.collect(ctx, dropped...)
 	}
 	return total, nil
+}
+
+// ExistingKeys returns which of keys hold an object in bucket, at most limit.
+func (s *Store) ExistingKeys(ctx context.Context, bucket string, keys []string, limit int) ([]string, error) {
+	bid, err := bucketID(ctx, s.read, bucket)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for len(keys) > 0 && len(out) < limit {
+		chunk := keys[:min(renameBatch, len(keys))]
+		keys = keys[len(chunk):]
+		args := []any{bid}
+		for _, k := range chunk {
+			args = append(args, k)
+		}
+		args = append(args, limit-len(out))
+		rows, err := s.read.QueryContext(ctx, `SELECT key FROM objects
+			WHERE bucket_id = ? AND is_latest = 1 AND delete_marker = 0
+			  AND key IN (?`+strings.Repeat(",?", len(chunk)-1)+`) LIMIT ?`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, k)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

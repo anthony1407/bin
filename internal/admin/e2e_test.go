@@ -43,6 +43,7 @@ type env struct {
 	dir     string
 	client  *http.Client
 	csrf    string
+	handler http.Handler // the console, for requests from chosen addresses
 }
 
 func newEnv(t *testing.T) *env {
@@ -64,12 +65,13 @@ func newEnv(t *testing.T) *env {
 		Auth: &sigv4.Verifier{Region: "us-east-1", Store: keys}, Keys: keys, Audit: rec, Log: log,
 	}))
 	t.Cleanup(s3srv.Close)
-	console := httptest.NewServer(NewHandler(Options{
+	handler := NewHandler(Options{
 		Store: store, Keys: keys, Audit: rec, Region: "us-east-1", DataDir: dir, PublicURL: s3srv.URL, Log: log, LogRing: ring,
-	}))
+	})
+	console := httptest.NewServer(handler)
 	t.Cleanup(console.Close)
 	jar, _ := cookiejar.New(nil)
-	return &env{t: t, console: console.URL, s3URL: s3srv.URL, dir: dir, client: &http.Client{Jar: jar}}
+	return &env{t: t, console: console.URL, s3URL: s3srv.URL, dir: dir, client: &http.Client{Jar: jar}, handler: handler}
 }
 
 // call sends a console API request and decodes the JSON answer into out.

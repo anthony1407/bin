@@ -111,3 +111,35 @@ func TestBucketOwnerCleared(t *testing.T) {
 		t.Errorf("bucket after the key was deleted: %+v", b)
 	}
 }
+
+func TestExistingKeys(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, t.TempDir())
+	mustCreate(t, s, "docs")
+	if err := s.SetBucketVersioning(ctx, "docs", VersioningEnabled); err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for i := range renameBatch + 5 { // more than one query's worth
+		keys = append(keys, "none/"+strconv.Itoa(i))
+	}
+	put(t, s, "docs", "a", "x", PutOptions{})
+	put(t, s, "docs", "b", "x", PutOptions{})
+	put(t, s, "docs", "deleted", "x", PutOptions{})
+	if err := s.DeleteObject(ctx, "docs", "deleted"); err != nil {
+		t.Fatal(err)
+	}
+	keys = append(keys, "deleted", "a", "b")
+	if got, err := s.ExistingKeys(ctx, "docs", keys, 10); err != nil || len(got) != 2 {
+		t.Errorf("existing: %v %v", got, err)
+	}
+	if got, err := s.ExistingKeys(ctx, "docs", keys, 1); err != nil || len(got) != 1 {
+		t.Errorf("limited: %v %v", got, err)
+	}
+	if got, err := s.ExistingKeys(ctx, "docs", nil, 10); err != nil || got != nil {
+		t.Errorf("no keys: %v %v", got, err)
+	}
+	if _, err := s.ExistingKeys(ctx, "nope", keys, 10); !errors.Is(err, ErrNoSuchBucket) {
+		t.Errorf("missing bucket: %v", err)
+	}
+}

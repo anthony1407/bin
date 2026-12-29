@@ -43,7 +43,7 @@ import {
   X,
 } from "lucide-react";
 import Editor, { DiffEditor } from "../components/CodeEditor";
-import { ApiError, api, downloadObject, uploadFile, type Bucket, type FolderInfo, type ObjectInfo, type ObjectVersion, type ShareLink } from "../api";
+import { ApiError, api, downloadObject, uploadFile, type Bucket, type FolderInfo, type ObjectInfo, type ObjectVersion, type ShareLink, type TransferConflict } from "../api";
 import { useIsAdmin } from "../auth";
 import { baseName, bytes, count, dateTime, duration, relative, timeLeft } from "../lib/format";
 import { BinMark, Button, EmptyState, Field, IconButton, Input, Modal, Spinner, cx, errorText, useToast } from "../components/ui";
@@ -1747,6 +1747,9 @@ export function ExplorerPage() {
   const [transferPrefix, setTransferPrefix] = useState("");
   const [transferMode, setTransferMode] = useState<"copy" | "move">("copy");
   const [transferBusy, setTransferBusy] = useState(false);
+  // Files at the destination the transfer would replace, once the server said so.
+  const [transferConflict, setTransferConflict] = useState<TransferConflict | null>(null);
+  useEffect(() => setTransferConflict(null), [transferOpen, transferTargetBucket, transferPrefix, transferMode]);
   const [allBuckets, setAllBuckets] = useState<Bucket[]>([]);
   const [jobs, setJobs] = useState<UploadJob[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -1835,12 +1838,17 @@ export function ExplorerPage() {
         targetBucket: transferTargetBucket,
         targetPrefix: transferPrefix.trim(),
         move,
+        replace: !!transferConflict,
       });
       const files = `${count(copied)} file${copied === 1 ? "" : "s"}`;
       toast("ok", !move ? `Copied ${files}.` : trashed > 0 ? `Moved ${files}. The originals are in the Trash.` : `Moved ${files}.`);
       setTransferOpen(false);
       setSelected(new Set());
     } catch (e) {
+      if (e instanceof ApiError && e.code === "target_exists") {
+        setTransferConflict(e.data as unknown as TransferConflict);
+        return;
+      }
       toast("error", errorText(e));
     } finally {
       setTransferBusy(false);
@@ -2994,12 +3002,14 @@ export function ExplorerPage() {
               Cancel
             </Button>
             <Button
-              variant="primary"
+              variant={transferConflict ? "danger" : "primary"}
               busy={transferBusy}
               icon={<FolderInput className="size-4" />}
               onClick={executeTransfer}
             >
-              {transferBusy ? "Transferring…" : transferMode === "copy" ? "Copy Objects" : "Move Objects"}
+              {transferBusy
+                ? "Transferring…"
+                : `${transferMode === "copy" ? "Copy" : "Move"} ${transferConflict ? "and Replace" : "Objects"}`}
             </Button>
           </>
         }
@@ -3063,6 +3073,26 @@ export function ExplorerPage() {
               s3://{transferTargetBucket}/{transferPrefix ? (transferPrefix.endsWith("/") ? transferPrefix : transferPrefix + "/") : ""}[filename]
             </span>
           </div>
+
+          {transferConflict && (
+            <div role="alert" className="rounded-md border border-danger/30 bg-danger-soft p-3 text-xs">
+              <p className="font-semibold text-danger">
+                {transferConflict.more ? "More than " : ""}
+                {count(transferConflict.conflicts.length)} file{transferConflict.conflicts.length === 1 ? "" : "s"} already
+                exist{transferConflict.conflicts.length === 1 ? "s" : ""} at the destination and will be replaced.
+              </p>
+              <ul className="mt-2 max-h-32 space-y-0.5 overflow-y-auto font-mono text-ink">
+                {transferConflict.conflicts.map((k) => (
+                  <li key={k} className="break-all">
+                    {k}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-muted">
+                Replaced files do not go to the Trash. They can only be recovered if the destination bucket has versioning on.
+              </p>
+            </div>
+          )}
         </div>
       </Modal>
       <BucketAnalyticsModal open={analyticsOpen} onClose={() => setAnalyticsOpen(false)} bucket={bucket} objects={objects} meta={meta} />

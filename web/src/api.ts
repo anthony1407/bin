@@ -1,6 +1,12 @@
 // Client for bin's admin API (docs/admin-api.md). Session cookies travel
 // automatically; state-changing requests add the CSRF token from the session.
 
+/** What a refused copy or move would replace: ApiError.data of "target_exists". */
+export interface TransferConflict {
+  conflicts: string[];
+  more: boolean;
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -370,11 +376,13 @@ export const api = {
     request<{ moved: number }>("POST", `/buckets/${enc(bucket)}/trash/restore`, { keys, prefixes }),
   /**
    * Copies objects and folders into targetPrefix of targetBucket, server side.
-   * With move, the originals then go to the source bucket's trash.
+   * With move, the originals then go to the source bucket's trash. Unless
+   * replace is set, fails with "target_exists" (see TransferConflict) when files
+   * at the destination would be lost.
    */
   copyObjects: (
     bucket: string,
-    req: { keys: string[]; prefixes: string[]; targetBucket: string; targetPrefix: string; move: boolean },
+    req: { keys: string[]; prefixes: string[]; targetBucket: string; targetPrefix: string; move: boolean; replace: boolean },
   ) => request<{ copied: number; trashed: number }>("POST", `/buckets/${enc(bucket)}/copy`, req),
   /** What each folder holds, nested content included. Slower than a listing: asked for after it. */
   folderUsage: (bucket: string, prefixes: string[]) =>

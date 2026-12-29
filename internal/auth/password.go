@@ -27,6 +27,17 @@ const (
 	argonSaltLen = 16
 )
 
+// argonSlots bounds how many hashes are computed at once, whoever asks: each
+// one takes argonMemory (about 80 MB in all), so a burst of sign-ins waits
+// its turn instead of exhausting the server's memory.
+var argonSlots = make(chan struct{}, 4)
+
+func argonKey(password string, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
+	argonSlots <- struct{}{}
+	defer func() { <-argonSlots }()
+	return argon2.IDKey([]byte(password), salt, time, memory, threads, keyLen)
+}
+
 // MinPasswordLength and MaxPasswordLength bound console passwords, in characters.
 const (
 	MinPasswordLength = 6
@@ -76,7 +87,7 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	sum := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	sum := argonKey(password, salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 	enc := base64.RawStdEncoding
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version, argonMemory, argonTime, argonThreads, enc.EncodeToString(salt), enc.EncodeToString(sum)), nil
@@ -116,12 +127,12 @@ func checkPassword(stored, password string) (bool, error) {
 	if err != nil || len(want) == 0 || len(want) > 64 {
 		return false, errBadHash
 	}
-	got := argon2.IDKey([]byte(password), salt, time, memory, threads, uint32(len(want)))
+	got := argonKey(password, salt, time, memory, threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1, nil
 }
 
 // DummyPasswordCheck spends the time of a real check, so a sign-in for a key
 // without a password (or that does not exist) is not told apart by timing.
 func DummyPasswordCheck(password string) {
-	argon2.IDKey([]byte(password), make([]byte, argonSaltLen), argonTime, argonMemory, argonThreads, argonKeyLen)
+	argonKey(password, make([]byte, argonSaltLen), argonTime, argonMemory, argonThreads, argonKeyLen)
 }

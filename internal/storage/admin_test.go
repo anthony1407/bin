@@ -166,3 +166,27 @@ func TestScrub(t *testing.T) {
 		t.Errorf("scrub two buckets: %+v", res)
 	}
 }
+
+// Prefixes with characters of several bytes match like any other.
+func TestNonASCIIPrefix(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, t.TempDir())
+	mustCreate(t, s, "docs")
+	for _, k := range []string{"Diseños/año.png", "Diseños/b.png", "Diseño.png", "日本/año.png"} {
+		put(t, s, "docs", k, "x", PutOptions{})
+	}
+	for _, prefix := range []string{"Diseños/", "日本/"} {
+		found, err := s.SearchObjects(ctx, "docs", prefix, "año", 10)
+		if err != nil || len(found) != 1 || found[0].Key != prefix+"año.png" {
+			t.Errorf("search under %s: %+v %v", prefix, found, err)
+		}
+	}
+	if n, err := s.PurgePrefix(ctx, "docs", "Diseños/"); err != nil || n != 2 {
+		t.Errorf("purge: %d %v", n, err)
+	}
+	for k, want := range map[string]bool{"Diseños/b.png": false, "Diseño.png": true, "日本/año.png": true} {
+		if _, err := s.StatObject(ctx, "docs", k); (err == nil) != want {
+			t.Errorf("%s after the purge: %v", k, err)
+		}
+	}
+}

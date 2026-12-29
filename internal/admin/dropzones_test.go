@@ -164,12 +164,12 @@ func TestLoginLimiterForgetsOldIPs(t *testing.T) {
 	l := newLoginLimiter()
 	l.now = func() time.Time { return now }
 	for i := range sweepAbove {
-		l.fail("10.0." + strconv.Itoa(i/256) + "." + strconv.Itoa(i%256))
+		l.failAs("10.0."+strconv.Itoa(i/256)+"."+strconv.Itoa(i%256), "", 0)
 	}
 	now = now.Add(loginWindow + time.Second)
-	l.fail("192.0.2.1")
-	l.fail("192.0.2.2")
-	if len(l.fails) != 2 {
-		t.Errorf("%d IPs tracked after the sweep, want 2", len(l.fails))
+	l.failAs("192.0.2.1", "", 0)
+	l.failAs("192.0.2.2", "", 0)
+	if len(l.tries) != 2 {
+		t.Errorf("%d IPs tracked after the sweep, want 2", len(l.tries))
 	}
 }

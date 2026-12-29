@@ -106,6 +106,41 @@ type transferRequest struct {
 	TargetBucket string   `json:"targetBucket"`
 	TargetPrefix string   `json:"targetPrefix"` // folder the items land in; "" is the bucket root
 	Move         bool     `json:"move"`
+	// Replace accepts that objects already at the destination are lost.
+	// Without it, a transfer that would replace any is refused.
+	Replace bool `json:"replace"`
+}
+
+// maxConflicts is how many existing objects a refused transfer names.
+const maxConflicts = 20
+
+// transferConflict is the answer to a transfer that would replace objects.
+type transferConflict struct {
+	apiError
+	Conflicts []string `json:"conflicts"` // the first ones, in no particular order
+	More      bool     `json:"more"`      // there are others
+}
+
+// transferClash finds an item whose destination is also the destination of
+// another, or an item that is itself to be copied or moved: one of the two
+// would be lost. Folder markers are left out, as folders merge.
+func transferClash(pairs []storage.Rename, sameBucket bool) (string, bool) {
+	sources, targets := make(map[string]bool, len(pairs)), make(map[string]bool, len(pairs))
+	if sameBucket {
+		for _, p := range pairs {
+			sources[p.From] = true
+		}
+	}
+	for _, p := range pairs {
+		if strings.HasSuffix(p.To, "/") {
+			continue
+		}
+		if targets[p.To] || sources[p.To] {
+			return p.To, true
+		}
+		targets[p.To] = true
+	}
+	return "", false
 }
 
 // lastSegment is the name of a key or folder within its parent.
@@ -116,7 +151,8 @@ func lastSegment(key string) string {
 
 // copyObjects copies (or moves) objects and folders into a folder of the
 // same or another bucket. Each item keeps its name; folders keep their
-// content's layout. Existing objects at the destination are replaced.
+// content's layout. Objects already at the destination are only replaced when
+// the request says so, and two items never land on the same key.
 func (h *Handler) copyObjects(w http.ResponseWriter, r *http.Request) {
 	var in transferRequest
 	if !readJSON(w, r, &in) {
@@ -160,10 +196,14 @@ func (h *Handler) copyObjects(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var pairs []storage.Rename
+	added := map[storage.Rename]bool{}
 	add := func(from, to string) {
-		if target != bucket || from != to { // already there otherwise
-			pairs = append(pairs, storage.Rename{From: from, To: to})
+		p := storage.Rename{From: from, To: to}
+		if (target == bucket && from == to) || added[p] { // already there, or listed twice
+			return
 		}
+		added[p] = true
+		pairs = append(pairs, p)
 	}
 	for _, k := range in.Keys {
 		add(k, dst+lastSegment(k))
@@ -177,6 +217,29 @@ func (h *Handler) copyObjects(w http.ResponseWriter, r *http.Request) {
 		to := dst + lastSegment(p) + "/"
 		for _, o := range objs {
 			add(o.Key, to+strings.TrimPrefix(o.Key, p))
+		}
+	}
+
+	if key, clash := transferClash(pairs, target == bucket); clash {
+		writeError(w, http.StatusConflict, "duplicate_target",
+			"Two of the selected items would end up as "+key+". Transfer them separately, or to different folders.")
+		return
+	}
+	if !in.Replace {
+		var keys []string
+		for _, p := range pairs {
+			if !strings.HasSuffix(p.To, "/") {
+				keys = append(keys, p.To)
+			}
+		}
+		taken, err := h.opts.Store.ExistingKeys(ctx, target, keys, maxConflicts+1)
+		if err != nil {
+			h.storageError(w, r, err)
+			return
+		}
+		if len(taken) > 0 {
+			writeTransferConflict(w, taken)
+			return
 		}
 	}
 
@@ -212,4 +275,16 @@ func (h *Handler) copyObjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"copied": done, "trashed": trashed})
+}
+
+func writeTransferConflict(w http.ResponseWriter, taken []string) {
+	const code = "target_exists"
+	if sw, ok := w.(*statusWriter); ok {
+		sw.errCode = code // for the audit log
+	}
+	writeJSON(w, http.StatusConflict, transferConflict{
+		apiError:  apiError{Error: code, Message: "Some files already exist at the destination and would be replaced."},
+		Conflicts: taken[:min(len(taken), maxConflicts)],
+		More:      len(taken) > maxConflicts,
+	})
 }

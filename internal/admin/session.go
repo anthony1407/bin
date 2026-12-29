@@ -11,9 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"bin/internal/auth"
@@ -69,27 +67,33 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if wait := h.limiter.blocked(ip); wait > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		writeError(w, http.StatusTooManyRequests, "too_many_attempts", "Too many failed sign-in attempts. Try again later.")
+	if mustWait(w, h.limiter.blocked(ip), tooManySignIns) {
 		return
 	}
 	var in loginBody
 	if !readJSON(w, r, &in) {
 		return
 	}
+	try := h.limiter.begin("")
+	defer try.cancel()
+	if mustWait(w, try.reserve(ip, maxLoginFailures), tooManySignIns) {
+		return
+	}
 	akOK := subtle.ConstantTimeCompare([]byte(in.AccessKey), []byte(h.opts.Keys.RootAccessKey)) == 1
 	if !akOK {
-		h.userLogin(w, r, ip, in)
+		h.userLogin(w, r, try, in)
+		return
+	}
+	if mustWait(w, try.reserveAccount(h.opts.Keys.RootAccessKey, maxRootFailures), tooManyOnAccount) {
 		return
 	}
 	skOK := subtle.ConstantTimeCompare([]byte(in.SecretKey), []byte(h.opts.Keys.RootSecretKey)) == 1
 	setAuditActor(r, in.AccessKey)
 	if !skOK {
-		h.loginFailed(w, r, ip)
+		h.loginFailed(w, r, try)
 		return
 	}
-	h.limiter.reset(ip)
+	try.succeeded()
 	sess, err := h.startSession(w, r, in.AccessKey, "")
 	if err != nil {
 		h.storageError(w, r, err)
@@ -98,8 +102,8 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sess)
 }
 
-func (h *Handler) loginFailed(w http.ResponseWriter, r *http.Request, ip string) {
-	h.limiter.fail(ip)
+func (h *Handler) loginFailed(w http.ResponseWriter, r *http.Request, try *signInAttempt) {
+	try.failed()
 	server.Annotate(r.Context(), slog.String("login", "failed"))
 	writeError(w, http.StatusUnauthorized, "invalid_credentials", "Wrong access key or password.")
 }
@@ -117,26 +121,9 @@ func (h *Handler) consoleKey(ctx context.Context, accessKey string) (storage.Acc
 	return k, true
 }
 
-// accountLimit is the limiter entry of one account: failures against it count
-// whatever IP they come from, so spreading guesses over many addresses does
-// not help. (It also means someone can lock an account for a while by
-// failing on purpose; the window is short and an admin can still help.)
-func accountLimit(accessKey string) string { return "key:" + accessKey }
-
-// accountBlocked answers 429 when an account had too many recent failures.
-func (h *Handler) accountBlocked(w http.ResponseWriter, accessKey string) bool {
-	wait := h.limiter.blocked(accountLimit(accessKey))
-	if wait <= 0 {
-		return false
-	}
-	w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-	writeError(w, http.StatusTooManyRequests, "too_many_attempts", "Too many failed attempts on this account. Try again later.")
-	return true
-}
-
 // userLogin signs in an access key's user with its console password, and its
 // authenticator code when the user turned on a second factor.
-func (h *Handler) userLogin(w http.ResponseWriter, r *http.Request, ip string, in loginBody) {
+func (h *Handler) userLogin(w http.ResponseWriter, r *http.Request, try *signInAttempt, in loginBody) {
 	password := in.SecretKey
 	k, ok := h.consoleKey(r.Context(), in.AccessKey)
 	if !ok || k.PasswordHash == "" {
@@ -145,23 +132,21 @@ func (h *Handler) userLogin(w http.ResponseWriter, r *http.Request, ip string, i
 		// Only real accounts are tracked: random names must not fill the limiter.
 		auth.DummyPasswordCheck(password)
 		setAuditActor(r, "(unknown)")
-		h.loginFailed(w, r, ip)
+		h.loginFailed(w, r, try)
 		return
 	}
 	setAuditActor(r, k.AccessKey)
-	if h.accountBlocked(w, k.AccessKey) {
+	if mustWait(w, try.reserveAccount(k.AccessKey, maxLoginFailures), tooManyOnAccount) {
 		return
 	}
 	if !auth.CheckPassword(k.PasswordHash, password) {
-		h.limiter.fail(accountLimit(k.AccessKey))
-		h.loginFailed(w, r, ip)
+		h.loginFailed(w, r, try)
 		return
 	}
-	if !h.checkSecondFactor(w, r, ip, k, in.TOTP) {
+	if !h.checkSecondFactor(w, r, try, k, in.TOTP) {
 		return
 	}
-	h.limiter.reset(ip)
-	h.limiter.reset(accountLimit(k.AccessKey))
+	try.succeeded()
 	sess, err := h.startSession(w, r, k.AccessKey, k.AccessKey)
 	if err != nil {
 		h.storageError(w, r, err)
@@ -273,75 +258,4 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
-}
-
-// --- brute-force protection ------------------------------------------------------
-
-const (
-	maxLoginFailures = 10
-	loginWindow      = 15 * time.Minute
-)
-
-// sweepAbove is how many tracked IPs make fail() drop the ones whose
-// failures all left the window (at most once per window): an IP that failed
-// once and never came back would otherwise be kept forever, and rotating
-// addresses (cheap with IPv6) would grow the map without bound.
-const sweepAbove = 10000
-
-// loginLimiter blocks an IP after maxLoginFailures failed sign-ins within
-// loginWindow, until the window passes.
-type loginLimiter struct {
-	mu        sync.Mutex
-	fails     map[string][]time.Time
-	now       func() time.Time
-	lastSweep time.Time
-}
-
-func newLoginLimiter() *loginLimiter {
-	return &loginLimiter{fails: map[string][]time.Time{}, now: time.Now}
-}
-
-func (l *loginLimiter) recent(ip string) []time.Time {
-	cutoff := l.now().Add(-loginWindow)
-	kept := l.fails[ip][:0]
-	for _, t := range l.fails[ip] {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
-	if len(kept) == 0 {
-		delete(l.fails, ip)
-	} else {
-		l.fails[ip] = kept
-	}
-	return kept
-}
-
-// blocked returns how long ip must wait, or 0.
-func (l *loginLimiter) blocked(ip string) time.Duration {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	recent := l.recent(ip)
-	if len(recent) < maxLoginFailures {
-		return 0
-	}
-	return recent[0].Add(loginWindow).Sub(l.now())
-}
-
-func (l *loginLimiter) fail(ip string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.fails[ip] = append(l.recent(ip), l.now())
-	if len(l.fails) > sweepAbove && l.now().Sub(l.lastSweep) >= loginWindow {
-		l.lastSweep = l.now()
-		for other := range l.fails {
-			l.recent(other) // deletes the IP once nothing recent is left
-		}
-	}
-}
-
-func (l *loginLimiter) reset(ip string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.fails, ip)
 }

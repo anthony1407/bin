@@ -2,6 +2,7 @@ package admin
 
 import (
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -64,19 +65,22 @@ func TestUserBucketLimits(t *testing.T) {
 // Failures against one account lock it, even when no single IP failed often:
 // guesses spread over many addresses still count against the account.
 func TestAccountLockout(t *testing.T) {
-	h := &Handler{limiter: newLoginLimiter()}
+	l := newLoginLimiter()
 	for i := range maxLoginFailures {
-		h.limiter.fail("203.0.113." + string(rune('0'+i))) // a different IP each time: none is blocked
-		h.limiter.fail(accountLimit("target"))
+		// A different IP each time: none is blocked.
+		if !l.failAs("203.0.113."+strconv.Itoa(i), "target", maxLoginFailures) {
+			t.Fatalf("attempt %d refused", i+1)
+		}
 	}
-	if h.limiter.blocked("203.0.113.1") > 0 {
+	if l.blocked("203.0.113.1") > 0 {
 		t.Fatal("an IP with one failure is blocked")
 	}
 	w := httptest.NewRecorder()
-	if !h.accountBlocked(w, "target") || w.Code != 429 || w.Header().Get("Retry-After") == "" {
+	wait := l.begin("").reserveAccount("target", maxLoginFailures)
+	if !mustWait(w, wait, tooManyOnAccount) || w.Code != 429 || w.Header().Get("Retry-After") == "" {
 		t.Errorf("account after %d failures from different IPs: %d", maxLoginFailures, w.Code)
 	}
-	if h.accountBlocked(httptest.NewRecorder(), "someone-else") {
+	if l.begin("").reserveAccount("someone-else", maxLoginFailures) > 0 {
 		t.Error("another account is blocked too")
 	}
 

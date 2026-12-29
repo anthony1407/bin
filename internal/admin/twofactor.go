@@ -62,7 +62,7 @@ func (t *totpSetups) drop(session string) {
 // checkSecondFactor verifies the code of a key whose user turned on a second
 // factor, and remembers its time step so the code works once. It writes the
 // error response and returns false when the sign-in must stop.
-func (h *Handler) checkSecondFactor(w http.ResponseWriter, r *http.Request, ip string, k storage.AccessKey, code string) bool {
+func (h *Handler) checkSecondFactor(w http.ResponseWriter, r *http.Request, try *signInAttempt, k storage.AccessKey, code string) bool {
 	if k.TOTPSecretEnc == "" {
 		return true
 	}
@@ -78,8 +78,7 @@ func (h *Handler) checkSecondFactor(w http.ResponseWriter, r *http.Request, ip s
 	}
 	step, ok := auth.VerifyTOTP(secret, code, time.Now(), k.TOTPLastStep)
 	if !ok {
-		h.limiter.fail(ip)
-		h.limiter.fail(accountLimit(k.AccessKey))
+		try.failed()
 		writeError(w, http.StatusUnauthorized, "invalid_totp", "The authenticator code is wrong or was already used.")
 		return false
 	}
@@ -176,7 +175,9 @@ func (h *Handler) disableTOTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if h.accountBlocked(w, k.AccessKey) {
+	try := h.limiter.begin(k.AccessKey)
+	defer try.cancel()
+	if mustWait(w, try.reserveAccount(k.AccessKey, maxLoginFailures), tooManyOnAccount) {
 		return
 	}
 	secret, err := h.opts.Keys.Box.Decrypt(k.TOTPSecretEnc)
@@ -185,7 +186,7 @@ func (h *Handler) disableTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := auth.VerifyTOTP(secret, in.Code, time.Now(), k.TOTPLastStep); !ok {
-		h.limiter.fail(accountLimit(k.AccessKey))
+		try.failed()
 		writeFieldError(w, "invalid_totp", "code", "The code is wrong or was already used.")
 		return
 	}

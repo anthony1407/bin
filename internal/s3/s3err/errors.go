@@ -57,6 +57,7 @@ var (
 	ErrEntityTooSmall               = newErr("EntityTooSmall", 400, "Your proposed upload is smaller than the minimum allowed object size.")
 	ErrIllegalLocationConstraint    = newErr("IllegalLocationConstraintException", 400, "The location constraint is incompatible for the region specific endpoint this request was sent to.")
 	ErrIncompleteBody               = newErr("IncompleteBody", 400, "You did not provide the number of bytes specified by the Content-Length HTTP header.")
+	ErrSlowDown                     = newErr("SlowDown", 503, "Please reduce your request rate.")
 	ErrInternalError                = newErr("InternalError", 500, "We encountered an internal error, please try again.")
 	ErrInvalidAccessKeyID           = newErr("InvalidAccessKeyId", 403, "The AWS Access Key Id you provided does not exist in our records.")
 	ErrInvalidArgument              = newErr("InvalidArgument", 400, "Invalid Argument")

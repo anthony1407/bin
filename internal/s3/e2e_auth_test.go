@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -241,5 +242,43 @@ func TestE2EQuota(t *testing.T) {
 	_, err := e.root.PutObject(ctx, &awss3.PutObjectInput{Bucket: aws.String("small"), Key: aws.String("b"), Body: strings.NewReader("123456")})
 	if code := apiCode(err); code != "QuotaExceeded" {
 		t.Errorf("over quota: %v", err)
+	}
+}
+
+// A presigned upload URL must not become a copy of another object by adding
+// a header its signer never saw.
+func TestE2EPresignedPutCannotCopy(t *testing.T) {
+	e := newAuthE2E(t)
+	ctx := context.Background()
+	for _, b := range []string{"secret", "drop"} {
+		if _, err := e.root.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String(b)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.put(t, "secret", "plans.txt", "top secret")
+	u, err := sigv4.Presign("PUT", e.url+"/drop/in.txt", testAK, testSecret, "us-east-1", time.Hour, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(copySource string) int {
+		req, _ := http.NewRequest("PUT", u, strings.NewReader("mine"))
+		if copySource != "" {
+			req.Header.Set("X-Amz-Copy-Source", copySource)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := send("secret/plans.txt"); code != 403 {
+		t.Errorf("copy through a presigned upload: %d", code)
+	}
+	if _, err := e.store.StatObject(ctx, "drop", "in.txt"); err == nil {
+		t.Error("the copy was made")
+	}
+	if code := send(""); code != 200 {
+		t.Errorf("plain presigned upload: %d", code)
 	}
 }

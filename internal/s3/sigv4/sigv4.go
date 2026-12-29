@@ -65,6 +65,8 @@ type Verifier struct {
 
 	mu   sync.Mutex
 	keys map[signingKeyID][]byte // derived keys; they change once a day
+
+	guesses guessLimiter
 }
 
 type signingKeyID struct{ secret, date, region string }
@@ -108,6 +110,8 @@ var (
 		"X-Amz-Algorithm only supports \"AWS4-HMAC-SHA256\"")
 	errBadExpires = s3err.ErrAuthorizationQueryMalformed.WithMessage(
 		"X-Amz-Expires must be a number of seconds between 1 and 604800")
+	errUnsignedHeaders = s3err.ErrAccessDenied.WithMessage(
+		"There were headers present in the request which were not signed")
 )
 
 // Verify authenticates r. On success it replaces r.Body with a reader that
@@ -223,8 +227,10 @@ func (v *Verifier) verifyHeader(r *http.Request, authz string) (*Auth, error) {
 
 	key := v.signingKey(secret, cred.date, cred.region)
 	query := canonicalQuery(r.URL.RawQuery, false)
-	if !signatureMatches(r, query, signedHeaders, payload, key, amzDate, cred.scope(), signature) {
-		return nil, s3err.ErrSignatureDoesNotMatch
+	if err := v.checkSignature(r, cred.accessKey, secret, signedHeaders, func() bool {
+		return signatureMatches(r, query, signedHeaders, payload, key, amzDate, cred.scope(), signature)
+	}); err != nil {
+		return nil, err
 	}
 
 	if err := wrapBody(r, payload, &chunkSigner{key: key, amzDate: amzDate, scope: cred.scope(), seed: signature}); err != nil {
@@ -271,8 +277,10 @@ func (v *Verifier) verifyQuery(r *http.Request) (*Auth, error) {
 
 	key := v.signingKey(secret, cred.date, cred.region)
 	query := canonicalQuery(r.URL.RawQuery, true)
-	if !signatureMatches(r, query, signedHeaders, payload, key, amzDate, cred.scope(), signature) {
-		return nil, s3err.ErrSignatureDoesNotMatch
+	if err := v.checkSignature(r, cred.accessKey, secret, signedHeaders, func() bool {
+		return signatureMatches(r, query, signedHeaders, payload, key, amzDate, cred.scope(), signature)
+	}); err != nil {
+		return nil, err
 	}
 	if payload != UnsignedPayload {
 		if err := wrapBody(r, payload, nil); err != nil {
@@ -280,6 +288,48 @@ func (v *Verifier) verifyQuery(r *http.Request) (*Auth, error) {
 		}
 	}
 	return &Auth{AccessKey: cred.accessKey}, nil
+}
+
+// checkSignature runs match, the comparison of the request's signature, within
+// the limit on guesses, and then requires the x-amz-* headers to be signed.
+func (v *Verifier) checkSignature(r *http.Request, accessKey, secret string, signedHeaders []string, match func() bool) error {
+	guessable := len(secret) < guessableSecret
+	id := accessKey + "@" + remoteHost(r)
+	if guessable && v.guesses.blocked(id, v.now()) {
+		return errTooManyGuesses
+	}
+	if !match() {
+		if guessable {
+			v.guesses.fail(id, v.now())
+		}
+		return s3err.ErrSignatureDoesNotMatch
+	}
+	if hasUnsignedAmzHeader(r, signedHeaders) {
+		return errUnsignedHeaders
+	}
+	return nil
+}
+
+// unsignedAllowed are the x-amz-* headers accepted without being listed as
+// signed: the first two are part of what is signed anyway (or unused, in a
+// presigned URL), and the last is added on the way by CloudFront. None
+// changes what a request does.
+var unsignedAllowed = map[string]bool{
+	"x-amz-content-sha256": true, "x-amz-date": true, "x-amz-cf-id": true,
+}
+
+// hasUnsignedAmzHeader reports whether r carries an x-amz-* header its
+// signature does not cover. Those headers change what a request does: with
+// x-amz-copy-source, whoever holds a presigned upload URL could turn the
+// upload into a copy of any object its signer can read.
+func hasUnsignedAmzHeader(r *http.Request, signedHeaders []string) bool {
+	for name := range r.Header {
+		name = strings.ToLower(name)
+		if strings.HasPrefix(name, "x-amz-") && !unsignedAllowed[name] && !contains(signedHeaders, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // signatureMatches checks the signature against the strictly re-encoded path
