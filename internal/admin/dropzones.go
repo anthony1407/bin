@@ -1,11 +1,13 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -276,6 +278,57 @@ func numberedName(name string, n int) string {
 	return strings.TrimSuffix(name, ext) + " (" + strconv.Itoa(n) + ")" + ext
 }
 
+// dropzoneSlots counts the uploads running through each dropzone, so those
+// running at the same moment cannot exceed the link's file limit together: an
+// upload takes a place before it stores anything. In memory is enough, since a
+// data directory has one server and an upload does not outlive it.
+type dropzoneSlots struct {
+	mu sync.Mutex
+	m  map[string]*dropzoneUse
+}
+
+// dropzoneUse is kept only while uploads run.
+type dropzoneUse struct {
+	stored  int // files received: read from the store by the first, then counted
+	running int
+}
+
+func newDropzoneSlots() *dropzoneSlots { return &dropzoneSlots{m: map[string]*dropzoneUse{}} }
+
+// take reserves a place for one file, or returns ok false when limit are
+// stored or on their way. recorded reads how many the store has; it is asked
+// only when nothing runs, so a file just recorded is never counted twice.
+// The caller must call done once, saying whether the file was stored and only
+// after recording it.
+func (s *dropzoneSlots) take(id string, limit int, recorded func() (int, error)) (done func(stored bool), ok bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.m[id]
+	if u == nil {
+		n, err := recorded()
+		if err != nil {
+			return nil, false, err
+		}
+		u = &dropzoneUse{stored: n}
+	}
+	if u.stored+u.running >= limit {
+		return nil, false, nil
+	}
+	u.running++
+	s.m[id] = u
+	return func(stored bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		u.running--
+		if stored {
+			u.stored++
+		}
+		if u.running == 0 {
+			delete(s.m, id)
+		}
+	}, true, nil
+}
+
 // publicDropzoneUpload stores the body as one file under the dropzone prefix.
 // Existing files are never replaced: a taken name gets a number appended.
 func (h *Handler) publicDropzoneUpload(w http.ResponseWriter, r *http.Request) {
@@ -296,18 +349,21 @@ func (h *Handler) publicDropzoneUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", "The file is larger than this link allows.")
 		return
 	}
-	// Uploads running at the same moment can each pass this check: the limit
-	// may be exceeded by those few, never by an unbounded number.
+	stored := false
 	if d.MaxFiles > 0 {
-		n, err := h.opts.Store.DropzoneUploadCount(r.Context(), d.ID)
+		done, ok, err := h.dropzoneSlots.take(d.ID, d.MaxFiles, func() (int, error) {
+			return h.opts.Store.DropzoneUploadCount(r.Context(), d.ID)
+		})
 		if err != nil {
 			h.storageError(w, r, err)
 			return
 		}
-		if n >= d.MaxFiles {
-			writeError(w, http.StatusForbidden, "file_limit_reached", "This upload link has received all the files it accepts.")
+		if !ok {
+			writeError(w, http.StatusForbidden, "file_limit_reached",
+				"This upload link has received all the files it accepts, counting those being uploaded now.")
 			return
 		}
+		defer func() { done(stored) }()
 	}
 
 	key := ""
@@ -338,12 +394,19 @@ func (h *Handler) publicDropzoneUpload(w http.ResponseWriter, r *http.Request) {
 		h.storageError(w, r, err)
 		return
 	}
-	// The file is stored either way; a lost history row only hides it from the console list.
-	if err := h.opts.Store.RecordDropzoneUpload(r.Context(), d.ID, storage.DropzoneUpload{
-		Key: key, Size: info.Size, Remote: clientIP(r), UserAgent: truncate(r.UserAgent(), maxUserAgent),
-	}); err != nil {
-		h.opts.Log.Warn("dropzone: upload not recorded", "id", d.ID, "key", key, "err", err)
-	}
+	stored = true
+	h.recordDropzoneUpload(r, d.ID, key, info.Size)
 	h.opts.Log.Info("dropzone upload", "id", d.ID, "bucket", d.Bucket, "key", key, "size", info.Size)
 	writeJSON(w, http.StatusCreated, map[string]string{"name": strings.TrimPrefix(key, d.Prefix)})
+}
+
+// recordDropzoneUpload remembers a stored file. The record also counts
+// towards the link's limit, so it is written even if the uploader has already
+// hung up. If it fails the file stays, missing from the console's list.
+func (h *Handler) recordDropzoneUpload(r *http.Request, id, key string, size int64) {
+	if err := h.opts.Store.RecordDropzoneUpload(context.WithoutCancel(r.Context()), id, storage.DropzoneUpload{
+		Key: key, Size: size, Remote: clientIP(r), UserAgent: truncate(r.UserAgent(), maxUserAgent),
+	}); err != nil {
+		h.opts.Log.Warn("dropzone: upload not recorded", "id", id, "key", key, "err", err)
+	}
 }

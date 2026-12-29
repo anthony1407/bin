@@ -104,8 +104,8 @@ type importJobs struct {
 	// overwrites its outcome.
 	saveMu sync.Mutex
 	mu     sync.Mutex
-	jobs map[string]*importJob
-	sem  chan struct{}
+	jobs   map[string]*importJob
+	sem    chan struct{}
 }
 
 // jobSaveInterval is how often a running job's progress is saved, so a job

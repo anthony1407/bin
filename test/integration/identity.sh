@@ -23,6 +23,12 @@ console_login
 
 # --- LDAP ---------------------------------------------------------------------------
 
+# The image configures itself with a temporary server that already answers,
+# then starts the real one, which is the only one to log this line.
+for _ in $(seq 1 60); do
+  [[ "$(docker logs "$LDAP" 2>&1)" == *"slapd starting"* ]] && break
+  sleep 1
+done
 for _ in $(seq 1 30); do
   docker exec "$LDAP" ldapsearch -x -H ldap://localhost -b dc=example,dc=org -D cn=admin,dc=example,dc=org \
     -w adminpw -s base >/dev/null 2>&1 && break
@@ -41,6 +47,10 @@ check "ldap: empty form refused, field named" '"field":"serverAddr"' "$(api PUT 
 SAVED=$(api PUT /identity/ldap "$LDAP_CFG")
 check "ldap: save" "status=200" "$SAVED"
 check "ldap: password never sent back" "absent" "$(echo "$SAVED" | grep -q adminpw && echo present || echo absent)"
+# Neither saving nor testing sends the stored password to another server.
+MOVED=$(echo "$LDAP_CFG" | sed 's/"lookupBindPassword":"[^"]*",//; s/:389"/:390"/')
+check "ldap: test of another server needs the password" '"error":"secret_required"' "$(api POST /identity/ldap/test "$MOVED")"
+check "ldap: saving another server needs the password" '"error":"secret_required"' "$(api PUT /identity/ldap "$MOVED")"
 
 # ldap_login <user> <password>: a fresh browser signing in with LDAP.
 ldap_login() {

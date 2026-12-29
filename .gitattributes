@@ -1,0 +1,3 @@
+# LF in every checkout, Windows included: bash cannot run scripts with CRLF
+# and gofmt reports Go files that have it.
+* text=auto eol=lf

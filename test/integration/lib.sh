@@ -30,6 +30,9 @@ CURL_IMAGE=curlimages/curl:8.23.0
 
 WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK"
+# Mounted into the clients, and curl's image does not run as root: on Linux it
+# could not enter a directory only its owner may use.
+chmod 777 "$WORK"
 
 # native converts a path for programs outside Git Bash (Docker Desktop, Windows
 # executables). Elsewhere it returns the path unchanged.

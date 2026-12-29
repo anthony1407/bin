@@ -69,7 +69,9 @@ type Handler struct {
 	repl       *replicator
 	zips       *zipTickets
 	totp       *totpSetups
-	exports    *importJobs // export runs, one job per bucket (see export.go)
+
+	dropzoneSlots *dropzoneSlots
+	exports       *importJobs // export runs, one job per bucket (see export.go)
 }
 
 // NewHandler returns the console HTTP handler.
@@ -79,7 +81,8 @@ func NewHandler(opts Options) http.Handler {
 	}
 	h := &Handler{opts: opts, started: time.Now(), limiter: newLoginLimiter(), imports: newImportJobs(opts.Store, opts.Log),
 		oidcStates: newOIDCStates(), repl: newReplicator(), zips: newZipTickets(), totp: newTOTPSetups(),
-		exports: newExportJobs(opts.Store, opts.Log)}
+		dropzoneSlots: newDropzoneSlots(),
+		exports:       newExportJobs(opts.Store, opts.Log)}
 	// Jobs a previous run of bin left unfinished are recorded as interrupted
 	// (one call covers imports and exports: they share the table).
 	h.imports.interrupt()

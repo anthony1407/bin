@@ -1,12 +1,17 @@
 package admin
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"bin/internal/auth"
+	"bin/internal/storage"
 )
 
 // newUser creates a key with a console password and returns it signed in.
@@ -186,5 +191,128 @@ func TestSecondFactor(t *testing.T) {
 	}
 	if c, why := login(""); c != 200 {
 		t.Errorf("after removal: %d %s", c, why)
+	}
+}
+
+// enableSecondFactor turns a user's second factor on and returns its secret.
+// The current code is spent by doing so; the next one is free.
+func enableSecondFactor(t *testing.T, u *env) string {
+	t.Helper()
+	var setup struct{ Secret string }
+	if c := u.call("POST", "/api/v1/account/totp/setup", nil, &setup); c != 200 {
+		t.Fatalf("setup: %d", c)
+	}
+	code, _ := auth.TOTPCodeAt(setup.Secret, time.Now())
+	if c := u.call("POST", "/api/v1/account/totp/enable", map[string]string{"code": code}, nil); c != 204 {
+		t.Fatalf("enable: %d", c)
+	}
+	return setup.Secret
+}
+
+// Whoever sees a code cannot use it next to its owner: of the sign-ins sent
+// at the same moment with one code, one gets in.
+func TestSecondFactorCodeWorksOnceAtTheSameMoment(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	key, u := newUser(t, e, map[string]any{"name": "careful"})
+	secret := enableSecondFactor(t, u)
+	code, _ := auth.TOTPCodeAt(secret, time.Now().Add(30*time.Second))
+
+	const attempts = 5 // fewer than the account's failure limit
+	status := make([]int, attempts)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range status {
+		browser := e.asUser()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			status[i] = browser.call("POST", "/api/v1/login", map[string]string{
+				"accessKey": key.AccessKey, "secretKey": "User-pass5", "totp": code}, nil)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	in, refused := 0, 0
+	for _, s := range status {
+		switch s {
+		case 200:
+			in++
+		case 401:
+			refused++
+		}
+	}
+	if in != 1 || refused != attempts-1 {
+		t.Errorf("statuses %v, want one 200 and the rest 401", status)
+	}
+}
+
+// The same, without depending on timing: both requests read the key before
+// either used the code.
+func TestSpendTOTP(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.login()
+	key, u := newUser(t, e, map[string]any{"name": "careful"})
+	enableSecondFactor(t, u)
+	h := &Handler{opts: Options{Store: e.store, Log: slog.New(slog.DiscardHandler)}}
+	seen, err := e.store.GetAccessKey(ctx, key.AccessKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := seen.TOTPLastStep + 1
+	if err := h.spendTOTP(ctx, seen, step, nil); err != nil {
+		t.Fatalf("first use: %v", err)
+	}
+	remove := func(k *storage.AccessKey) { k.TOTPSecretEnc, k.TOTPLastStep = "", 0 }
+	for name, change := range map[string]func(*storage.AccessKey){"signing in": nil, "turning it off": remove} {
+		if err := h.spendTOTP(ctx, seen, step, change); !errors.Is(err, errTOTPSpent) {
+			t.Errorf("second use, %s: %v", name, err)
+		}
+	}
+	if k, _ := e.store.GetAccessKey(ctx, key.AccessKey); k.TOTPSecretEnc == "" || k.TOTPLastStep != step {
+		t.Errorf("a refused code changed the key: secret kept %v, step %d", k.TOTPSecretEnc != "", k.TOTPLastStep)
+	}
+	// A code of a second factor that was replaced meanwhile proves nothing.
+	e.store.UpdateAccessKey(ctx, key.AccessKey, func(k *storage.AccessKey) error {
+		k.TOTPSecretEnc, k.TOTPLastStep = "another", 0
+		return nil
+	})
+	if err := h.spendTOTP(ctx, seen, step+1, remove); !errors.Is(err, errTOTPSpent) {
+		t.Errorf("code of a replaced second factor: %v", err)
+	}
+}
+
+// Turning the second factor off needs a code that was not used, and setting
+// one up cannot replace another that was finished meanwhile.
+func TestSecondFactorOffAndReplaced(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.login()
+	key, u := newUser(t, e, map[string]any{"name": "careful"})
+	secret := enableSecondFactor(t, u)
+	used, _ := auth.TOTPCodeAt(secret, time.Now())
+	if c := u.call("POST", "/api/v1/account/totp/disable", map[string]string{"code": used}, nil); c != 400 {
+		t.Errorf("off with a used code: %d", c)
+	}
+	next, _ := auth.TOTPCodeAt(secret, time.Now().Add(30*time.Second))
+	if c := u.call("POST", "/api/v1/account/totp/disable", map[string]string{"code": next}, nil); c != 204 {
+		t.Fatalf("off: %d", c)
+	}
+
+	var setup struct{ Secret string }
+	u.call("POST", "/api/v1/account/totp/setup", nil, &setup)
+	e.store.UpdateAccessKey(ctx, key.AccessKey, func(k *storage.AccessKey) error {
+		k.TOTPSecretEnc = "from another session"
+		return nil
+	})
+	code, _ := auth.TOTPCodeAt(setup.Secret, time.Now())
+	var out map[string]any
+	if c := u.call("POST", "/api/v1/account/totp/enable", map[string]string{"code": code}, &out); c != 409 || out["error"] != "totp_enabled" {
+		t.Errorf("enable over another: %d %v", c, out)
+	}
+	if k, _ := e.store.GetAccessKey(ctx, key.AccessKey); k.TOTPSecretEnc != "from another session" {
+		t.Error("the finished second factor was replaced")
 	}
 }

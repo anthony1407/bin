@@ -52,6 +52,14 @@ check "token never in the access log" "absent" \
   "$(docker logs "$HOST" 2>&1 | grep -qF "$TOKEN" && echo present || echo absent)"
 check "uploads in the audit log" '"action":"DropzoneUpload"' "$(api GET '/audit?q=DropzoneUpload')"
 
+# Eight uploads at once through a link for three files.
+FEW=$(api POST /dropzones '{"bucket":"inbox","prefix":"few","expiresIn":3600,"maxBytes":200000,"maxFiles":3}' | json_field url | sed 's/.*#//')
+docker run --rm --network "$NET" -v "$WORK_NATIVE:/work" "$CURL_IMAGE" -s --parallel --parallel-immediate -X PUT \
+  -H "X-Dropzone-Token: $FEW" --data-binary @/work/contract.pdf -o /dev/null -w '%{http_code}\n' \
+  "http://$HOST:$CONSOLE_PORT/api/v1/public/dropzone/files?name=f[1-8].pdf" >"$WORK/few.txt"
+check "uploads at once stay within the file limit" "3 stored, 5 refused" \
+  "$(grep -c 201 "$WORK/few.txt") stored, $(grep -c 403 "$WORK/few.txt") refused"
+
 check "delete link" "status=204" "$(api DELETE "/dropzones/$DZ_ID")"
 check "deleted link stops at once" "status=404" "$(upload late.pdf contract.pdf)"
 check "files stay after the link is gone" "contract.pdf" "$(aws_ s3 ls --recursive s3://inbox)"

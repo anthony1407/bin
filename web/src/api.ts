@@ -321,7 +321,7 @@ export const api = {
   },
 
   openIDConfig: () => request<OpenIDConfig>("GET", "/identity/openid"),
-  saveOpenIDConfig: (c: OpenIDConfig & { clientSecret?: string }) => request<OpenIDConfig>("PUT", "/identity/openid", c),
+  saveOpenIDConfig: (c: OpenIDConfig & { clientSecret?: string; removeClientSecret?: boolean }) => request<OpenIDConfig>("PUT", "/identity/openid", c),
   testOpenID: (configUrl: string) =>
     request<{ issuer: string; authorizationEndpoint: string; scopesSupported?: string[]; claimsSupported?: string[] }>(
       "POST",

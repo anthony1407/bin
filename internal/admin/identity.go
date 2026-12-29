@@ -11,7 +11,9 @@ import (
 // Identity providers let people sign in to the console with an OpenID Connect
 // provider or an LDAP directory. Their configuration lives in the settings
 // table as JSON, with secrets encrypted by the master key; the API never
-// returns a secret, only whether one is set. Only members of the configured
+// returns a secret, only whether one is set, and never sends a stored one to a
+// server it was not typed for: whoever changes the address must type it again.
+// Only members of the configured
 // admin group (claim value or group DN) may sign in, with full access, as
 // root does. Root can always sign in, so a broken configuration cannot lock
 // anyone out.
@@ -117,7 +119,9 @@ type openIDJSON struct {
 	ConfigURL    string `json:"configUrl"`
 	ClientID     string `json:"clientId"`
 	ClientSecret string `json:"clientSecret,omitempty"` // write only; empty keeps the stored one
-	SecretSet    bool   `json:"clientSecretSet"`        // read only
+	// RemoveSecret (write only) forgets the stored secret, for a public client.
+	RemoveSecret bool   `json:"removeClientSecret,omitempty"`
+	SecretSet    bool   `json:"clientSecretSet"` // read only
 	ClaimName    string `json:"claimName"`
 	AdminValue   string `json:"adminValue"`
 	DisplayName  string `json:"displayName"`
@@ -156,12 +160,22 @@ func (h *Handler) putOpenID(w http.ResponseWriter, r *http.Request) {
 		DisplayName: strings.TrimSpace(in.DisplayName), Scopes: strings.Join(strings.Fields(in.Scopes), " "),
 		RedirectURI: strings.TrimSpace(in.RedirectURI),
 	}
-	if in.ClientSecret != "" {
+	switch {
+	case in.ClientSecret != "":
 		c.SecretEnc = h.opts.Keys.Box.Encrypt(in.ClientSecret)
+	case in.RemoveSecret:
+		c.SecretEnc = ""
 	}
 	c = c.withDefaults()
 	if field, msg := validateOpenID(c); msg != "" {
 		writeFieldError(w, "invalid_openid_config", field, msg)
+		return
+	}
+	if in.ClientSecret == "" && c.SecretEnc != "" && c.ConfigURL != old.ConfigURL {
+		h.opts.Log.Warn("openid configuration refused: the stored client secret is for another provider",
+			"stored_for", old.ConfigURL, "config_url", c.ConfigURL)
+		writeFieldError(w, "secret_required", "clientSecret",
+			"Enter the client secret again: the stored one is only sent to the provider it was saved for.")
 		return
 	}
 	if err := h.saveSetting(r.Context(), settingOpenID, c); err != nil {
@@ -278,8 +292,32 @@ func (h *Handler) endProviderSessions(w http.ResponseWriter, r *http.Request, us
 	return true
 }
 
+// protection ranks how safely the connection carries the lookup password.
+func (c ldapConfig) protection() int {
+	switch {
+	case c.TLSMode == "none":
+		return 0 // anyone on the way can read it
+	case c.TLSSkipVerify:
+		return 1 // anyone on the way can pose as the server
+	}
+	return 2
+}
+
+// needsPassword says why the password stored with old must not be sent with
+// c, or returns "".
+func (c ldapConfig) needsPassword(old ldapConfig) string {
+	switch {
+	case !strings.EqualFold(c.ServerAddr, old.ServerAddr):
+		return "Enter the password again: the stored one is only sent to the server it was saved for."
+	case c.protection() < old.protection():
+		return "Enter the password again to send it over a less protected connection."
+	}
+	return ""
+}
+
 // readLDAPConfig reads and validates an LDAP configuration from the body,
-// keeping the stored lookup password when none is given. complete requires
+// keeping the stored lookup password when none is given, unless it would go
+// to another server or over a weaker connection. complete requires
 // every field sign-in needs, as saving does.
 func (h *Handler) readLDAPConfig(w http.ResponseWriter, r *http.Request, complete bool) (ldapConfig, bool) {
 	var in ldapJSON
@@ -305,6 +343,17 @@ func (h *Handler) readLDAPConfig(w http.ResponseWriter, r *http.Request, complet
 	if field, msg := validateLDAP(c, complete); msg != "" {
 		writeFieldError(w, "invalid_ldap_config", field, msg)
 		return ldapConfig{}, false
+	}
+	if why := c.needsPassword(old); in.LookupPassword == "" && c.LookupPasswordEnc != "" && c.ServerAddr != "" && why != "" {
+		if c.LookupBindDN != "" {
+			h.opts.Log.Warn("ldap configuration refused: the stored password is for another server or connection",
+				"stored_for", old.ServerAddr, "server", c.ServerAddr, "tls", c.TLSMode)
+			writeFieldError(w, "secret_required", "lookupBindPassword", why)
+			return ldapConfig{}, false
+		}
+		// Anonymous lookups send no password. Forget it, or a lookup account
+		// added later would send it to this server.
+		c.LookupPasswordEnc = ""
 	}
 	return c, true
 }

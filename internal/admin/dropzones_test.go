@@ -1,8 +1,13 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -171,5 +176,182 @@ func TestLoginLimiterForgetsOldIPs(t *testing.T) {
 	l.failAs("192.0.2.2", "", 0)
 	if len(l.tries) != 2 {
 		t.Errorf("%d IPs tracked after the sweep, want 2", len(l.tries))
+	}
+}
+
+// newDropzone makes a bucket "inbox" and a link into it for maxFiles files,
+// and returns the link's ID and token.
+func newDropzone(t *testing.T, e *env, maxFiles int) (id, token string) {
+	t.Helper()
+	e.login()
+	e.call("POST", "/api/v1/buckets", map[string]string{"name": "inbox"}, nil)
+	var dz dropzoneJSON
+	if code := e.call("POST", "/api/v1/dropzones", map[string]any{
+		"bucket": "inbox", "expiresIn": 3600, "maxBytes": 10, "maxFiles": maxFiles,
+	}, &dz); code != 201 {
+		t.Fatalf("create: %d", code)
+	}
+	return dz.ID, dz.URL[strings.Index(dz.URL, "#")+1:]
+}
+
+// slowUpload starts a two-byte upload that stops after the first byte until
+// the returned writer gets the other one. The channel gets its status. It
+// skips the network, where a refusal only arrives once the body was sent.
+func (e *env) slowUpload(token, name string) (*io.PipeWriter, <-chan int) {
+	body, w := io.Pipe()
+	req := httptest.NewRequest("PUT", "/api/v1/public/dropzone/files?name="+name, body)
+	req.ContentLength = 2
+	req.Header.Set(dropzoneTokenHeader, token)
+	status := make(chan int, 1)
+	go func() {
+		answer := httptest.NewRecorder()
+		e.handler.ServeHTTP(answer, req)
+		body.Close() // as a server does: ends writes nobody reads
+		status <- answer.Code
+	}()
+	go w.Write([]byte("a")) // a refused upload may never read it
+	return w, status
+}
+
+// Uploads running at the same moment count towards the limit together.
+func TestDropzoneLimitHoldsForUploadsAtTheSameMoment(t *testing.T) {
+	e := newEnv(t)
+	id, token := newDropzone(t, e, 2)
+
+	const uploads = 6
+	var writers []*io.PipeWriter
+	results := make(chan int, uploads)
+	for i := range uploads {
+		w, status := e.slowUpload(token, "f"+strconv.Itoa(i))
+		writers = append(writers, w)
+		go func() { results <- <-status }()
+	}
+	// All but two are refused while those two still run.
+	for range uploads - 2 {
+		select {
+		case code := <-results:
+			if code != 403 {
+				t.Errorf("status %d while two uploads run, want 403", code)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("more uploads than the limit are running")
+		}
+	}
+	for _, w := range writers {
+		go func() {
+			w.Write([]byte("b"))
+			w.Close()
+		}()
+	}
+	for range 2 {
+		select {
+		case code := <-results:
+			if code != 201 {
+				t.Errorf("upload with a place: %d", code)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("an upload with a place never ended")
+		}
+	}
+	if n, _ := e.store.DropzoneUploadCount(context.Background(), id); n != 2 {
+		t.Errorf("%d files recorded, want 2", n)
+	}
+	if code, _ := e.dropzoneUpload(token, "late", "x"); code != 403 {
+		t.Errorf("after the limit: %d", code)
+	}
+}
+
+// An upload cut half way gives its place back.
+func TestDropzoneCutUploadFreesItsPlace(t *testing.T) {
+	e := newEnv(t)
+	_, token := newDropzone(t, e, 1)
+	// Of two, the one refused shows that the other holds the only place.
+	w1, first := e.slowUpload(token, "cut1")
+	w2, second := e.slowUpload(token, "cut2")
+	other := first
+	select {
+	case code := <-first:
+		other = second
+		if code != 403 {
+			t.Fatalf("status %d, want 403", code)
+		}
+	case code := <-second:
+		if code != 403 {
+			t.Fatalf("status %d, want 403", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("both uploads are running")
+	}
+	w1.CloseWithError(errors.New("connection lost"))
+	w2.CloseWithError(errors.New("connection lost"))
+	<-other
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		code, _ := e.dropzoneUpload(token, "whole", "x")
+		if code == 201 {
+			return
+		}
+		if code != 403 || time.Now().After(deadline) {
+			t.Fatalf("after the cut: %d", code)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A file whose uploader left without waiting for the answer still counts:
+// otherwise hanging up in time would get around the limit.
+func TestDropzoneCountsUploadsOfClientsThatLeft(t *testing.T) {
+	e := newEnv(t)
+	id, token := newDropzone(t, e, 1)
+	h := &Handler{opts: Options{Store: e.store, Log: slog.New(slog.DiscardHandler)}}
+	gone, hangUp := context.WithCancel(context.Background())
+	hangUp()
+	h.recordDropzoneUpload(httptest.NewRequest("PUT", "/", nil).WithContext(gone), id, "gone", 1)
+	if n, _ := e.store.DropzoneUploadCount(context.Background(), id); n != 1 {
+		t.Errorf("%d uploads recorded, want 1", n)
+	}
+	if code, _ := e.dropzoneUpload(token, "more", "x"); code != 403 {
+		t.Errorf("over the limit: %d", code)
+	}
+}
+
+// A file recorded while others run is counted once, not twice.
+func TestDropzoneSlots(t *testing.T) {
+	s := newDropzoneSlots()
+	recorded := 0
+	take := func() func(bool) {
+		done, ok, err := s.take("dz", 3, func() (int, error) { return recorded, nil })
+		if err != nil || !ok {
+			return nil
+		}
+		return done
+	}
+	a, b := take(), take()
+	recorded++
+	a(true)
+	c := take()
+	if c == nil {
+		t.Fatal("no place for the third of three files")
+	}
+	if take() != nil {
+		t.Fatal("a fourth file got a place")
+	}
+	b(false) // failed: its place is free again
+	d := take()
+	if d == nil {
+		t.Fatal("a failed upload kept its place")
+	}
+	recorded += 2
+	c(true)
+	d(true)
+	if len(s.m) != 0 {
+		t.Errorf("%d dropzones still tracked with nothing running", len(s.m))
+	}
+	if take() != nil {
+		t.Error("a place after the limit")
+	}
+	failed := errors.New("no database")
+	if _, _, err := s.take("dz", 3, func() (int, error) { return 0, failed }); !errors.Is(err, failed) {
+		t.Errorf("a failed count: %v", err)
 	}
 }

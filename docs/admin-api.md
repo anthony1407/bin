@@ -22,7 +22,7 @@ access, existing or not.
 | Current session | `GET /api/v1/session` | Returns the same body; use it to recover the CSRF token after a page reload. |
 | Sign out | `POST /api/v1/logout` | Ends the session. |
 
-| Second factor | `POST /api/v1/account/totp/setup` → `{"secret","url"}`; `POST /api/v1/account/totp/enable` `{"code"}`; `POST /api/v1/account/totp/disable` `{"code"}` | User sessions only. A TOTP secret (RFC 6238, SHA-1, 6 digits, 30 s) for an authenticator app; enabling needs a code from it and ends the user's other sessions. With it on, `POST /login` and `POST /login/activate` also need `"totp"`: without it they answer `401 totp_required`, with a wrong or reused code `401 invalid_totp`. Each code works once. |
+| Second factor | `POST /api/v1/account/totp/setup` → `{"secret","url"}`; `POST /api/v1/account/totp/enable` `{"code"}`; `POST /api/v1/account/totp/disable` `{"code"}` | User sessions only. A TOTP secret (RFC 6238, SHA-1, 6 digits, 30 s) for an authenticator app; enabling needs a code from it and ends the user's other sessions. With it on, `POST /login` and `POST /login/activate` also need `"totp"`: without it they answer `401 totp_required`, with a wrong or reused code `401 invalid_totp`. Each code works once, also among requests sent at the same moment. `enable` answers `409 totp_enabled` if one is already on. |
 | Sessions | `GET /api/v1/sessions` (admins: `?accessKey=` to filter); `DELETE /api/v1/sessions/{id}` | `{"sessions":[{"id","user","role","remote","userAgent","createdAt","expiresAt","current"}]}`. Users see and end only their own. |
 
 After 10 failed attempts within 15 minutes on one account (password, code or
@@ -228,11 +228,18 @@ or `ldap:<username>` in the audit log.
 | Method and path | Body | Response |
 |---|---|---|
 | `GET /api/v1/identity/openid` | | openid config |
-| `PUT /api/v1/identity/openid` | openid config, plus `"clientSecret"` (write only; empty keeps the stored one) | openid config |
+| `PUT /api/v1/identity/openid` | openid config, plus `"clientSecret"` (write only; empty keeps the stored one) or `"removeClientSecret": true` (public client) | openid config |
 | `POST /api/v1/identity/openid/test` | `{"configUrl"}` | `{"issuer","authorizationEndpoint","scopesSupported"?,"claimsSupported"?}` |
 | `GET /api/v1/identity/ldap` | | ldap config |
-| `PUT /api/v1/identity/ldap` | ldap config, plus `"lookupBindPassword"` (write only) | ldap config |
-| `POST /api/v1/identity/ldap/test` | ldap config | `{"status":"ok"}`: connected and bound with the lookup account |
+| `PUT /api/v1/identity/ldap` | ldap config, plus `"lookupBindPassword"` (write only; empty keeps the stored one) | ldap config |
+| `POST /api/v1/identity/ldap/test` | as for `PUT`; required fields may be missing | `{"status":"ok"}`: connected and bound with the lookup account |
+
+A stored secret is only sent where it was saved for. With no secret in the
+body, `400 secret_required` (`field` names it) answers a change of `configUrl`
+or `serverAddr`, and a less protected LDAP connection (`tlsMode: none`, or
+`tlsSkipVerify` turned on), when saving and when testing. An LDAP server
+changed together with an empty `lookupBindDn` (anonymous searches) forgets the
+stored password instead.
 
 An openid config is
 `{"enabled","configUrl","clientId","clientSecretSet","claimName","adminValue","displayName","scopes","redirectUri","defaultRedirectUri"}`.
@@ -384,12 +391,12 @@ Upload links for people without an account.
 | Method and path | Body | Response |
 |---|---|---|
 | `GET /api/v1/dropzones` | | `{"dropzones": [dropzone]}` newest first, expired ones included |
-| `POST /api/v1/dropzones` | `{"bucket", "prefix"?, "note"?, "expiresIn": 60..2592000 (seconds), "maxBytes": 1..5 GiB (per file)}` | `201` dropzone |
+| `POST /api/v1/dropzones` | `{"bucket", "prefix"?, "note"?, "expiresIn": 60..2592000 (seconds), "maxBytes": 1..5 GiB (per file), "maxFiles"?: 1..10000 (default 100)}` | `201` dropzone |
 | `DELETE /api/v1/dropzones/{id}` | | `204`; the link stops working at once |
 | `GET /api/v1/dropzones/{id}/uploads` | | `{"uploads": [{"key","name","size","uploadedAt","remote","userAgent"}]}`, newest first, at most 500 |
 
 A dropzone is
-`{"id","bucket","prefix","note","maxBytes","createdAt","expiresAt","expired","url","uploads","uploadedBytes","lastUploadAt"?}`.
+`{"id","bucket","prefix","note","maxBytes","maxFiles","createdAt","expiresAt","expired","url","uploads","uploadedBytes","lastUploadAt"?}`.
 Every accepted upload is recorded with the uploader's IP (`remote`, the
 connection's address: behind a reverse proxy, the proxy's) and User-Agent; the
 upload page tells uploaders so. The record goes with its dropzone; the files
@@ -404,13 +411,14 @@ the `X-Dropzone-Token` header:
 
 | Method and path | Body | Response |
 |---|---|---|
-| `GET /api/v1/public/dropzone` | | `{"note","maxBytes","expiresAt"}` (the bucket and folder are not revealed) |
+| `GET /api/v1/public/dropzone` | | `{"note","maxBytes","expiresAt","filesLeft"?}` (the bucket and folder are not revealed) |
 | `PUT /api/v1/public/dropzone/files?name=…` | raw file, `Content-Length` required | `201 {"name"}`: the name it was stored under |
 
 A missing, unknown or expired token answers `404 no_such_dropzone`. The file
 name is reduced to its last path element without control characters. Uploads
 never replace a file: a taken name becomes `name (1).ext`, `name (2).ext`, and
-so on.
+so on. After `maxFiles` files, uploads answer `403 file_limit_reached`. Uploads
+in progress count too, and one that fails gives its place back.
 
 ### Audit log
 

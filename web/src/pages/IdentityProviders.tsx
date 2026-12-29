@@ -114,6 +114,7 @@ export function OpenIDPage() {
   };
   const setCfg = setCfgState;
   const [secret, setSecret] = useState("");
+  const [removeSecret, setRemoveSecret] = useState(false);
   const [errors, setErrors] = useState<Errors>({});
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -143,14 +144,20 @@ export function OpenIDPage() {
     const errs = validateOpenID(cfg!);
     setErrors(errs);
     if (Object.keys(errs).length > 0) return;
-    if (JSON.stringify(cfg) === savedCfg && !secret) {
+    if (JSON.stringify(cfg) === savedCfg && !secret && !removeSecret) {
       toast("ok", "No changes to save.");
       return;
     }
     setSaving(true);
     try {
-      loaded(await api.saveOpenIDConfig({ ...cfg!, ...(secret ? { clientSecret: secret } : {}) }));
+      loaded(
+        await api.saveOpenIDConfig({
+          ...cfg!,
+          ...(removeSecret ? { removeClientSecret: true } : secret ? { clientSecret: secret } : {}),
+        }),
+      );
       setSecret("");
+      setRemoveSecret(false);
       toast("ok", "OpenID configuration saved.");
     } catch (e) {
       setErrors(requestErrors(e));
@@ -206,14 +213,40 @@ export function OpenIDPage() {
             <Field label="Client ID" required error={errors.clientId}>
               <Input value={cfg.clientId} aria-invalid={!!errors.clientId} onChange={(e) => set("clientId", e.target.value)} placeholder="bin-console" />
             </Field>
-            <Field label="Client Secret" hint={cfg.clientSecretSet ? "Stored. Leave blank to keep it." : "Leave blank for a public client."}>
-              <PasswordInput
-                autoComplete="new-password"
-                value={secret}
-                onChange={(e) => setSecret(e.target.value)}
-                placeholder={cfg.clientSecretSet ? "••••••••" : ""}
-              />
-            </Field>
+            <div>
+              <Field
+                label="Client Secret"
+                hint={cfg.clientSecretSet ? "Stored. Leave blank to keep it, unless the provider changes." : "Leave blank for a public client."}
+                error={errors.clientSecret}
+              >
+                <PasswordInput
+                  autoComplete="new-password"
+                  value={secret}
+                  aria-invalid={!!errors.clientSecret}
+                  disabled={removeSecret}
+                  onChange={(e) => {
+                    setSecret(e.target.value);
+                    setErrors(({ clientSecret: _, ...rest }) => rest);
+                  }}
+                  placeholder={cfg.clientSecretSet && !removeSecret ? "••••••••" : ""}
+                />
+              </Field>
+              {cfg.clientSecretSet && (
+                <label className="mt-2 flex items-center gap-2 text-xs text-muted">
+                  <input
+                    type="checkbox"
+                    className="size-3.5 accent-[var(--accent)]"
+                    checked={removeSecret}
+                    onChange={(e) => {
+                      setRemoveSecret(e.target.checked);
+                      setSecret("");
+                      setErrors(({ clientSecret: _, ...rest }) => rest);
+                    }}
+                  />
+                  Remove the stored secret (public client)
+                </label>
+              )}
+            </div>
             <Field label="Claim Name" required hint="Claim listing the user's groups or roles." error={errors.claimName}>
               <Input value={cfg.claimName} aria-invalid={!!errors.claimName} onChange={(e) => set("claimName", e.target.value)} placeholder="groups" />
             </Field>
@@ -434,11 +467,19 @@ export function LDAPPage() {
                 placeholder="cn=bin,ou=services,dc=example,dc=com"
               />
             </Field>
-            <Field label="Lookup Bind Password" hint={cfg.lookupBindPasswordSet ? "Stored. Leave blank to keep it." : undefined}>
+            <Field
+              label="Lookup Bind Password"
+              hint={cfg.lookupBindPasswordSet ? "Stored. Leave blank to keep it, unless the server changes." : undefined}
+              error={errors.lookupBindPassword}
+            >
               <PasswordInput
                 autoComplete="new-password"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                aria-invalid={!!errors.lookupBindPassword}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  setErrors(({ lookupBindPassword: _, ...rest }) => rest);
+                }}
                 placeholder={cfg.lookupBindPasswordSet ? "••••••••" : ""}
               />
             </Field>

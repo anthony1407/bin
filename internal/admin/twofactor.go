@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -59,6 +61,32 @@ func (t *totpSetups) drop(session string) {
 	delete(t.m, session)
 }
 
+// errTOTPSpent refuses a code that was valid when read but that another
+// request used first.
+var errTOTPSpent = errors.New("authenticator code already used")
+
+// spendTOTP marks the time step of a verified code as used and applies change
+// (nil for none) to the key, both in one transaction. Requests carrying the
+// same code all verify it against the key they read; only the first to get
+// here succeeds, the others get errTOTPSpent. So do those whose second factor
+// was removed or replaced in between.
+func (h *Handler) spendTOTP(ctx context.Context, seen storage.AccessKey, step int64, change func(*storage.AccessKey)) error {
+	_, err := h.opts.Store.UpdateAccessKey(ctx, seen.AccessKey, func(k *storage.AccessKey) error {
+		if k.TOTPSecretEnc != seen.TOTPSecretEnc || step <= k.TOTPLastStep {
+			return errTOTPSpent
+		}
+		k.TOTPLastStep = step
+		if change != nil {
+			change(k)
+		}
+		return nil
+	})
+	if errors.Is(err, errTOTPSpent) {
+		h.opts.Log.Warn("authenticator code refused: another request used it first", "access_key", seen.AccessKey)
+	}
+	return err
+}
+
 // checkSecondFactor verifies the code of a key whose user turned on a second
 // factor, and remembers its time step so the code works once. It writes the
 // error response and returns false when the sign-in must stop.
@@ -77,22 +105,25 @@ func (h *Handler) checkSecondFactor(w http.ResponseWriter, r *http.Request, try 
 		return false
 	}
 	step, ok := auth.VerifyTOTP(secret, code, time.Now(), k.TOTPLastStep)
-	if !ok {
+	if ok {
+		err = h.spendTOTP(r.Context(), k, step, nil)
+	}
+	switch {
+	case !ok || errors.Is(err, errTOTPSpent):
 		try.failed()
 		writeError(w, http.StatusUnauthorized, "invalid_totp", "The authenticator code is wrong or was already used.")
 		return false
-	}
-	if _, err := h.opts.Store.UpdateAccessKey(r.Context(), k.AccessKey, func(k *storage.AccessKey) error {
-		if step > k.TOTPLastStep {
-			k.TOTPLastStep = step
-		}
-		return nil
-	}); err != nil {
+	case err != nil:
 		h.storageError(w, r, err)
 		return false
 	}
 	return true
 }
+
+// errTOTPOn refuses to enable a second factor over another.
+var errTOTPOn = errors.New("a second factor is already on")
+
+const totpOnMessage = "A second factor is already on. Turn it off first to set up another."
 
 // setupTOTP starts turning on a second factor: a new secret, for the user's
 // authenticator app.
@@ -108,7 +139,7 @@ func (h *Handler) setupTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if k.TOTPSecretEnc != "" {
-		writeError(w, http.StatusConflict, "totp_enabled", "A second factor is already on. Turn it off first to set up another.")
+		writeError(w, http.StatusConflict, "totp_enabled", totpOnMessage)
 		return
 	}
 	secret := auth.NewTOTPSecret()
@@ -136,10 +167,21 @@ func (h *Handler) enableTOTP(w http.ResponseWriter, r *http.Request) {
 		writeFieldError(w, "invalid_totp", "code", "The code does not match. Check the app and your device's clock.")
 		return
 	}
-	if _, err := h.opts.Store.UpdateAccessKey(r.Context(), sess.AccessKey, func(k *storage.AccessKey) error {
+	_, err := h.opts.Store.UpdateAccessKey(r.Context(), sess.AccessKey, func(k *storage.AccessKey) error {
+		// Another session may have finished its own setup meanwhile: replacing
+		// that one would lock out the app its user already has.
+		if k.TOTPSecretEnc != "" {
+			return errTOTPOn
+		}
 		k.TOTPSecretEnc, k.TOTPLastStep = h.opts.Keys.Box.Encrypt(secret), step
 		return nil
-	}); err != nil {
+	})
+	if errors.Is(err, errTOTPOn) {
+		h.totp.drop(sess.TokenHash)
+		writeError(w, http.StatusConflict, "totp_enabled", totpOnMessage)
+		return
+	}
+	if err != nil {
 		h.storageError(w, r, err)
 		return
 	}
@@ -185,12 +227,18 @@ func (h *Handler) disableTOTP(w http.ResponseWriter, r *http.Request) {
 		h.storageError(w, r, err)
 		return
 	}
-	if _, ok := auth.VerifyTOTP(secret, in.Code, time.Now(), k.TOTPLastStep); !ok {
+	step, ok := auth.VerifyTOTP(secret, in.Code, time.Now(), k.TOTPLastStep)
+	if ok {
+		err = h.spendTOTP(r.Context(), k, step, func(k *storage.AccessKey) {
+			k.TOTPSecretEnc, k.TOTPLastStep = "", 0
+		})
+	}
+	switch {
+	case !ok || errors.Is(err, errTOTPSpent):
 		try.failed()
 		writeFieldError(w, "invalid_totp", "code", "The code is wrong or was already used.")
 		return
-	}
-	if err := h.clearTOTP(r, sess.AccessKey); err != nil {
+	case err != nil:
 		h.storageError(w, r, err)
 		return
 	}

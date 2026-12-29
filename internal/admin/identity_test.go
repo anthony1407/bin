@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -383,5 +384,131 @@ func TestLDAPRejectsEmptyPassword(t *testing.T) {
 	// Must fail before any connection: an empty password is an anonymous bind.
 	if _, err := h.ldapAuthenticate(ldapConfig{ServerAddr: "192.0.2.1:389"}, "ana", ""); err != errLDAPCredentials {
 		t.Errorf("got %v", err)
+	}
+}
+
+// A stored lookup password never goes to a server, or over a connection, that
+// it was not typed for: an admin could otherwise read it from a server of
+// their own.
+func TestLDAPStoredPasswordStaysWithItsServer(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	contacted := make(chan struct{}, 10)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			contacted <- struct{}{}
+			c.Close()
+		}
+	}()
+
+	config := func(change map[string]any) map[string]any {
+		c := map[string]any{
+			"enabled": true, "serverAddr": "ldap.example.com:636", "tlsMode": "tls", "lookupBindDn": "cn=bin,dc=example,dc=com",
+			"userDnSearchBase": "ou=people,dc=example,dc=com", "userDnSearchFilter": "(uid=%s)",
+			"groupSearchBase": "ou=groups,dc=example,dc=com", "groupSearchFilter": "(member=%d)",
+			"adminGroupDn": "cn=admins,ou=groups,dc=example,dc=com",
+		}
+		for k, v := range change {
+			c[k] = v
+		}
+		return c
+	}
+	if code := e.call("PUT", "/api/v1/identity/ldap", config(map[string]any{"lookupBindPassword": "s3cret"}), nil); code != 200 {
+		t.Fatalf("save: %d", code)
+	}
+
+	elsewhere := map[string]any{"serverAddr": l.Addr().String(), "tlsMode": "none"}
+	for name, change := range map[string]map[string]any{
+		"another server":          elsewhere,
+		"another port":            {"serverAddr": "ldap.example.com:1636"},
+		"no TLS":                  {"tlsMode": "none"},
+		"certificate not checked": {"tlsSkipVerify": true},
+	} {
+		for _, req := range [][2]string{{"PUT", "/api/v1/identity/ldap"}, {"POST", "/api/v1/identity/ldap/test"}} {
+			var out map[string]string
+			if code := e.call(req[0], req[1], config(change), &out); code != 400 || out["error"] != "secret_required" || out["field"] != "lookupBindPassword" {
+				t.Errorf("%s, %s %s: %d %v", name, req[0], req[1], code, out)
+			}
+		}
+	}
+	select {
+	case <-contacted:
+		t.Error("the other server was contacted")
+	default:
+	}
+
+	// What does not send it anywhere else needs no password.
+	for name, change := range map[string]map[string]any{
+		"another case": {"serverAddr": "LDAP.example.com:636"},
+		"StartTLS":     {"tlsMode": "starttls"},
+		"other group":  {"adminGroupDn": "cn=others,ou=groups,dc=example,dc=com"},
+	} {
+		var saved ldapJSON
+		if code := e.call("PUT", "/api/v1/identity/ldap", config(change), &saved); code != 200 || !saved.LookupPasswordSet {
+			t.Errorf("%s: %d, password kept %v", name, code, saved.LookupPasswordSet)
+		}
+	}
+
+	// Typed again, it is sent (and this server hangs up on it).
+	elsewhere["lookupBindPassword"] = "s3cret"
+	if code := e.call("POST", "/api/v1/identity/ldap/test", config(elsewhere), nil); code != 502 {
+		t.Errorf("test with the password typed: %d", code)
+	}
+	select {
+	case <-contacted:
+	case <-time.After(5 * time.Second):
+		t.Error("the server was not contacted with the password typed")
+	}
+
+	// Anonymous lookups may move, but forget the password: adding a lookup
+	// account later must not send it to the new server.
+	delete(elsewhere, "lookupBindPassword")
+	elsewhere["lookupBindDn"] = ""
+	var saved ldapJSON
+	if code := e.call("PUT", "/api/v1/identity/ldap", config(elsewhere), &saved); code != 200 || saved.LookupPasswordSet {
+		t.Errorf("anonymous on another server: %d, password kept %v", code, saved.LookupPasswordSet)
+	}
+}
+
+// The same for the OpenID client secret, which a sign-in sends to the provider.
+func TestOpenIDStoredSecretStaysWithItsProvider(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	put := func(change map[string]any) (int, map[string]any) {
+		c := map[string]any{"enabled": true, "configUrl": "https://idp.example.com" + wellKnownSuffix,
+			"clientId": "bin-console", "adminValue": "bin-admins"}
+		for k, v := range change {
+			c[k] = v
+		}
+		var out map[string]any
+		return e.call("PUT", "/api/v1/identity/openid", c, &out), out
+	}
+	other := "https://other.example.com" + wellKnownSuffix
+	if code, out := put(map[string]any{"clientSecret": "s3cret"}); code != 200 || out["clientSecretSet"] != true {
+		t.Fatalf("save: %d %v", code, out)
+	}
+	if code, out := put(map[string]any{"displayName": "SSO 2"}); code != 200 || out["clientSecretSet"] != true {
+		t.Errorf("same provider: %d %v", code, out)
+	}
+	if code, out := put(map[string]any{"configUrl": other}); code != 400 || out["error"] != "secret_required" || out["field"] != "clientSecret" {
+		t.Errorf("another provider: %d %v", code, out)
+	}
+	if code, out := put(map[string]any{"configUrl": other, "clientSecret": "for-the-other"}); code != 200 || out["clientSecretSet"] != true {
+		t.Errorf("another provider with its secret: %d %v", code, out)
+	}
+	if code, out := put(map[string]any{"removeClientSecret": true}); code != 200 || out["clientSecretSet"] != false {
+		t.Errorf("public client: %d %v", code, out)
+	}
+	if code, _ := put(map[string]any{"configUrl": other}); code != 200 {
+		t.Errorf("another provider with no secret stored: %d", code)
 	}
 }

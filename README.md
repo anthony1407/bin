@@ -297,9 +297,16 @@ go run ./cmd/bin server ./data --address :9100 --console-address :9101
 make test         # Go unit and end-to-end tests (no Docker needed)
 make vet          # go vet and gofmt
 make integration  # aws-cli, rclone and curl against the image (needs Docker)
-make crash        # SIGKILL durability tests (needs Docker)
+make crash        # SIGKILL durability tests (needs Docker and Go)
 make check        # all of the above
 ```
+
+`bash test/integration/run-all.sh dropzone identity` runs only the scripts
+named, against the image in `BIN_IMAGE` (default `bin:dev`).
+
+GitHub Actions runs all of them on every push to `main` and every pull request,
+plus the race detector, a build of the console and `go vet` for Windows and
+macOS (`.github/workflows/ci.yml`).
 
 ## Scope and limits
 
