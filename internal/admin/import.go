@@ -96,9 +96,10 @@ type importJob struct {
 // database when it starts, every few seconds while it runs and when it ends,
 // so the history outlives a restart. A finished job then leaves memory.
 type importJobs struct {
-	kind  string // "import" or "export", as stored
-	store *storage.Store
-	log   *slog.Logger
+	kind      string // "import" or "export", as stored
+	store     *storage.Store
+	log       *slog.Logger
+	saveEvery time.Duration // jobSaveInterval, but for tests
 
 	// saveMu orders the saves of a job, so progress saved late never
 	// overwrites its outcome.
@@ -110,13 +111,13 @@ type importJobs struct {
 
 // jobSaveInterval is how often a running job's progress is saved, so a job
 // cut short by a restart still shows what it had copied.
-var jobSaveInterval = 5 * time.Second
+const jobSaveInterval = 5 * time.Second
 
 func newTransferJobs(kind string, max int, store *storage.Store, log *slog.Logger) *importJobs {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &importJobs{kind: kind, store: store, log: log, jobs: map[string]*importJob{}, sem: make(chan struct{}, max)}
+	return &importJobs{kind: kind, store: store, log: log, saveEvery: jobSaveInterval, jobs: map[string]*importJob{}, sem: make(chan struct{}, max)}
 }
 
 func newImportJobs(store *storage.Store, log *slog.Logger) *importJobs {
@@ -151,7 +152,7 @@ func (j *importJobs) add(job *importJob) importJob {
 
 // autosave saves a job's progress until it finishes.
 func (j *importJobs) autosave(id string) {
-	t := time.NewTicker(jobSaveInterval)
+	t := time.NewTicker(j.saveEvery)
 	defer t.Stop()
 	var last importJob
 	for range t.C {

@@ -12,6 +12,7 @@ import "@fontsource/ibm-plex-mono/latin-400.css";
 import "@fontsource/ibm-plex-mono/latin-500.css";
 import "./generated/tailwind.css";
 import { App } from "./App";
+import { CrashPage } from "./components/CrashPage";
 import { runningUploads, unsavedEdits } from "./lib/unsaved";
 
 // Browsers fetch a font only when text first needs it, so weights unused on
@@ -28,7 +29,7 @@ window.addEventListener("beforeunload", (e) => {
 
 // App declares the routes itself. The router is a data router only because
 // asking before leaving a page (useBlocker) needs one.
-const router = createBrowserRouter([{ path: "*", element: <App /> }]);
+const router = createBrowserRouter([{ path: "*", element: <App />, errorElement: <CrashPage /> }]);
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

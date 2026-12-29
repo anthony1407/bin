@@ -75,17 +75,26 @@ func (s *Store) CreateBucket(ctx context.Context, name string) error {
 // when set, is the access key that gets read-write access to the bucket as
 // its creator (see BucketsOwnedBy).
 func (s *Store) CreateBucketBy(ctx context.Context, name, createdBy, ownerKey string) error {
-	if !ValidBucketName(name) {
+	return s.CreateBucketWith(ctx, Bucket{Name: name, CreatedBy: createdBy, OwnerKey: ownerKey})
+}
+
+// CreateBucketWith creates an empty bucket with its settings (versioning,
+// quota, policy, creator and owner) in one step: it never exists without them.
+func (s *Store) CreateBucketWith(ctx context.Context, b Bucket) error {
+	if !ValidBucketName(b.Name) {
 		return ErrInvalidBucketName
 	}
+	if b.Versioning != "" && b.Versioning != VersioningEnabled && b.Versioning != VersioningSuspended {
+		return ErrInvalidVersioning
+	}
 	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := bucketID(ctx, tx, name); err == nil {
+		if _, err := bucketID(ctx, tx, b.Name); err == nil {
 			return ErrBucketExists
 		} else if !errors.Is(err, ErrNoSuchBucket) {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO buckets (name, created_at, created_by, owner_key) VALUES (?, ?, ?, ?)`,
-			name, s.nowNanos(), createdBy, ownerKey)
+		_, err := tx.ExecContext(ctx, `INSERT INTO buckets (name, created_at, versioning, quota_bytes, policy, created_by, owner_key)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, b.Name, s.nowNanos(), b.Versioning, b.QuotaBytes, b.Policy, b.CreatedBy, b.OwnerKey)
 		return err
 	})
 }

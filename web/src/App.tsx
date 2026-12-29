@@ -21,6 +21,7 @@ import { GroupsPage } from "./pages/Groups";
 import { AuditPage } from "./pages/Audit";
 import { LDAPPage, OpenIDPage } from "./pages/IdentityProviders";
 import { AccountPage } from "./pages/Account";
+import { localPath } from "./lib/localPath";
 
 function Routed() {
   const { session, loading } = useAuth();
@@ -44,8 +45,7 @@ function Routed() {
     );
   }
   if (location.pathname === "/login") {
-    const next = new URLSearchParams(location.search).get("next");
-    return <Navigate to={next && next.startsWith("/") && !next.startsWith("//") ? next : "/buckets"} replace />;
+    return <Navigate to={localPath(new URLSearchParams(location.search).get("next"))} replace />;
   }
   // Users (an access key's user) get their buckets and their account; the
   // server refuses them everything else anyway.

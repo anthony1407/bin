@@ -5,6 +5,7 @@ import { useAuth } from "../auth";
 import { api, ApiError, type LoginProviders } from "../api";
 import { BinLogo, BinMark, Button, Field, Input, PasswordInput, cx } from "../components/ui";
 import { PasswordRules } from "../components/PasswordRules";
+import { localPath } from "../lib/localPath";
 import { passwordProblem } from "../lib/password";
 
 // "key": root or an access key's user with their console password.
@@ -16,8 +17,7 @@ export function LoginPage() {
   const { signIn, signInLDAP, activate } = useAuth();
   const location = useLocation();
   const params = new URLSearchParams(location.search);
-  const nextParam = params.get("next");
-  const next = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") ? nextParam : "/buckets";
+  const next = localPath(params.get("next"));
   const [providers, setProviders] = useState<LoginProviders>({ openid: null, ldap: false });
   const [mode, setMode] = useState<Mode>("key");
   const [accessKey, setAccessKey] = useState("");

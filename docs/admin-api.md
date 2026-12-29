@@ -84,7 +84,7 @@ Errors always look like `{"error": "<code>", "message": "<human text>"}`.
 | Method and path | Body / query | Response |
 |---|---|---|
 | `GET /api/v1/buckets` | | `{"buckets": [bucket]}` |
-| `POST /api/v1/buckets` | `{"name", "policy"?}` (policy below; default private) | `201` bucket |
+| `POST /api/v1/buckets` | `{"name", "policy"?, "versioning"?, "quotaBytes"?}` (policy below; default private, unversioned, no limit) | `201` bucket, created with all its settings or not at all. Users may only give the name |
 | `GET /api/v1/buckets/{bucket}` | | bucket |
 | `DELETE /api/v1/buckets/{bucket}` | `?force=true` deletes the content first, every version and delete marker included | `204` |
 | `PUT /api/v1/buckets/{bucket}/tags` | `{"tags": {"k":"v"}}` (replaces all; `{}` removes) | bucket |
@@ -137,7 +137,8 @@ Object keys travel in the `key` query parameter (URL-encoded).
 
 | Method and path | Body / query | Response |
 |---|---|---|
-| `GET /api/v1/buckets/{bucket}/objects` | `prefix`, `delimiter` (default `/`), `after`, `limit` (≤1000), or `search`; `deleted=true` lists the objects whose latest version is a delete marker | `{"objects": [object], "prefixes": [...], "truncated", "nextAfter"}` |
+| `GET /api/v1/buckets/{bucket}/objects` | `prefix`, `delimiter` (default `/`), `after`, `limit` (≤1000); `search` looks for a text in the keys under the prefix, outside the trash unless the prefix is in it; `ext` (`jpg,png`), `minSize` (bytes) and `since` (RFC 3339) keep only the files that match, without folders; `deleted=true` lists the objects whose latest version is a delete marker | `{"objects": [object], "prefixes": [...], "truncated", "nextAfter"}` |
+| `GET /api/v1/buckets/{bucket}/breakdown` | | `{"objects","size","extensions": {"jpg": {"objects","size"}},"largest": [10 objects],"oldest"}` of every current object, trash included; the `""` extension gathers the rest |
 | `GET /api/v1/buckets/{bucket}/object?key=` | `versionId` for an older version | object with headers, metadata and checksums; `409 delete_marker` for a marker's version ID |
 | `GET /api/v1/buckets/{bucket}/download?key=` | `inline=1` to preview; `versionId`; `Range` supported | the bytes (sandboxed by CSP) |
 | `GET /api/v1/buckets/{bucket}/versions?key=` | | `{"versions": [{"versionId","isLatest","deleteMarker","size","etag","lastModified"}], "truncated"}`, newest first, at most 1000 |

@@ -17,6 +17,7 @@ import {
 import { api, type Bucket } from "../api";
 import { useAuth, useIsAdmin } from "../auth";
 import { bytes, count } from "../lib/format";
+import { quotaBytes, type QuotaUnit } from "../lib/quota";
 import { Button, IconButton, Input, Modal, Spinner, cx, errorText, useToast } from "../components/ui";
 
 const NAME_RULES = [
@@ -66,12 +67,13 @@ function CreateBucketModal({
   const [versioning, setVersioning] = useState(false);
   const [quota, setQuota] = useState(false);
   const [quotaAmount, setQuotaAmount] = useState("1");
-  const [quotaUnit, setQuotaUnit] = useState<"GiB" | "TiB">("TiB");
+  const [quotaUnit, setQuotaUnit] = useState<QuotaUnit>("TiB");
   const [isPublic, setIsPublic] = useState(false);
   const [busy, setBusy] = useState(false);
   const toast = useToast();
 
   const nameError = validateBucketName(name);
+  const quotaError = quota && quotaBytes(quotaAmount, quotaUnit) === null;
 
   useEffect(() => {
     if (open) {
@@ -92,25 +94,16 @@ function CreateBucketModal({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!name.trim() || nameError) return;
+    if (!name.trim() || nameError || quotaError || busy) return;
     setBusy(true);
 
     try {
-      const b = await api.createBucket(name.trim(), admin && isPublic ? { mode: "public" } : undefined);
-      if (!admin) {
-        onCreated(b);
-        return;
-      }
-      if (versioning) await api.setVersioning(b.name, "Enabled");
-      // If quota was set, apply it
-      if (quota) {
-        const factor = quotaUnit === "TiB" ? 1024 * 1024 * 1024 * 1024 : 1024 * 1024 * 1024;
-        const totalQuota = parseFloat(quotaAmount) * factor;
-        if (!isNaN(totalQuota) && totalQuota > 0) {
-          await api.setQuota(b.name, totalQuota);
-        }
-      }
-      onCreated(b);
+      const settings = {
+        policy: isPublic ? { mode: "public" as const } : undefined,
+        versioning: versioning ? ("Enabled" as const) : undefined,
+        quotaBytes: (quota && quotaBytes(quotaAmount, quotaUnit)) || undefined,
+      };
+      onCreated(await api.createBucket(name.trim(), admin ? settings : {}));
     } catch (err) {
       toast("error", errorText(err));
     } finally {
@@ -121,7 +114,8 @@ function CreateBucketModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => !busy && onClose()}
+      keepOpen={busy}
       size="xl"
       title={
         <span className="flex items-center gap-2">
@@ -264,10 +258,13 @@ function CreateBucketModal({
                 </label>
               </div>
               {quota && (
-                <div className="flex items-center gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2 pt-1">
                   <Input
                     type="number"
-                    min="1"
+                    min="0"
+                    step="any"
+                    aria-label="Quota amount"
+                    aria-invalid={quotaError}
                     value={quotaAmount}
                     onChange={(e) => setQuotaAmount(e.target.value)}
                     className="w-24 h-8 text-xs font-mono"
@@ -276,12 +273,13 @@ function CreateBucketModal({
                     name="quota-unit"
                     aria-label="Quota unit"
                     value={quotaUnit}
-                    onChange={(e) => setQuotaUnit(e.target.value as "GiB" | "TiB")}
+                    onChange={(e) => setQuotaUnit(e.target.value as QuotaUnit)}
                     className="h-8 rounded-md border border-line-strong bg-surface px-2 text-xs text-ink"
                   >
                     <option value="GiB">GiB</option>
                     <option value="TiB">TiB</option>
                   </select>
+                  {quotaError && <span className="text-xs text-danger">Enter an amount greater than zero, or turn the quota off.</span>}
                 </div>
               )}
             </div>
@@ -300,7 +298,7 @@ function CreateBucketModal({
               type="submit"
               variant="primary"
               busy={busy}
-              disabled={!name.trim() || !!nameError}
+              disabled={!name.trim() || !!nameError || quotaError}
             >
               Create Bucket
             </Button>

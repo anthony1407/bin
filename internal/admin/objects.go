@@ -76,9 +76,6 @@ func toObjectJSON(o storage.ObjectInfo) objectJSON {
 	return j
 }
 
-// listObjects lists a "folder" (prefix + delimiter), or searches under the
-// prefix when ?search= is set. With ?deleted=true it lists the objects of the
-// folder whose latest version is a delete marker.
 // folderJSON is what a listed folder (common prefix) holds.
 type folderJSON struct {
 	Objects      int64      `json:"objects"`
@@ -86,6 +83,42 @@ type folderJSON struct {
 	LastModified *time.Time `json:"lastModified"`
 }
 
+// maxFilterExts bounds the extensions of one ?ext= filter.
+const maxFilterExts = 100
+
+// listFilter reads the filters of a listing: ?ext=jpg,png, ?minSize= in bytes
+// and ?since= (RFC 3339).
+func listFilter(w http.ResponseWriter, q url.Values) (f storage.Filter, ok bool) {
+	if v := q.Get("ext"); v != "" {
+		f.Exts = strings.Split(strings.ToLower(v), ",")
+		if len(f.Exts) > maxFilterExts {
+			writeError(w, http.StatusBadRequest, "invalid_filter", "ext takes at most 100 extensions.")
+			return f, false
+		}
+	}
+	if v := q.Get("minSize"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_filter", "minSize must be a number of bytes.")
+			return f, false
+		}
+		f.MinSize = n
+	}
+	if v := q.Get("since"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_filter", "since must be a time such as 2026-01-31T00:00:00Z.")
+			return f, false
+		}
+		f.Since = t
+	}
+	return f, true
+}
+
+// listObjects lists a "folder" (prefix + delimiter), or searches under the
+// prefix when ?search= is set, optionally only what a filter selects. With
+// ?deleted=true it lists the objects of the folder whose latest version is a
+// delete marker.
 func (h *Handler) listObjects(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	bucket, prefix := r.PathValue("bucket"), q.Get("prefix")
@@ -98,28 +131,26 @@ func (h *Handler) listObjects(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = min(n, 1000)
 	}
-	if term := q.Get("search"); term != "" {
-		found, err := h.opts.Store.SearchObjects(r.Context(), bucket, prefix, term, limit+1)
-		if err != nil {
-			h.storageError(w, r, err)
-			return
-		}
-		out := make([]objectJSON, 0, len(found))
-		for i, o := range found {
-			if i < limit {
-				out = append(out, toObjectJSON(o))
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"objects": h.withShares(r, bucket, out), "prefixes": []string{}, "truncated": len(found) > limit})
+	opts := storage.ListOptions{Prefix: prefix, Delimiter: "/", After: q.Get("after"), MaxKeys: limit, Deleted: q.Get("deleted") == "true"}
+	if q.Has("delimiter") {
+		opts.Delimiter = q.Get("delimiter")
+	}
+	var ok bool
+	if opts.Filter, ok = listFilter(w, q); !ok {
 		return
 	}
-	delimiter := "/"
-	if q.Has("delimiter") {
-		delimiter = q.Get("delimiter")
+	var res storage.ListResult
+	var err error
+	if term := q.Get("search"); term != "" {
+		// Deleted files are found in the trash, not among the others: there they
+		// would come first and could fill the page.
+		if !strings.HasPrefix(prefix, trashPrefix) {
+			opts.Hide = trashPrefix
+		}
+		res, err = h.opts.Store.SearchObjects(r.Context(), bucket, term, opts)
+	} else {
+		res, err = h.opts.Store.ListObjects(r.Context(), bucket, opts)
 	}
-	res, err := h.opts.Store.ListObjects(r.Context(), bucket, storage.ListOptions{
-		Prefix: prefix, Delimiter: delimiter, After: q.Get("after"), MaxKeys: limit, Deleted: q.Get("deleted") == "true",
-	})
 	if err != nil {
 		h.storageError(w, r, err)
 		return
@@ -167,6 +198,32 @@ func (h *Handler) folderUsage(w http.ResponseWriter, r *http.Request) {
 		folders[p] = folderJSON{Objects: u.Objects, Size: u.Bytes, LastModified: optionalTime(u.Modified)}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"folders": folders})
+}
+
+type usageJSON struct {
+	Objects int64 `json:"objects"`
+	Size    int64 `json:"size"`
+}
+
+// bucketBreakdown sums up the current objects of a bucket, trash included:
+// what each extension takes, the largest ones and the oldest date.
+func (h *Handler) bucketBreakdown(w http.ResponseWriter, r *http.Request) {
+	b, err := h.opts.Store.BucketBreakdown(r.Context(), r.PathValue("bucket"))
+	if err != nil {
+		h.storageError(w, r, err)
+		return
+	}
+	exts := make(map[string]usageJSON, len(b.Exts))
+	for ext, u := range b.Exts {
+		exts[ext] = usageJSON{Objects: u.Objects, Size: u.Bytes}
+	}
+	largest := make([]objectJSON, 0, len(b.Largest))
+	for _, o := range b.Largest {
+		largest = append(largest, toObjectJSON(o))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"objects": b.Objects, "size": b.Bytes, "extensions": exts, "largest": largest, "oldest": optionalTime(b.Oldest),
+	})
 }
 
 // statObject returns an object's metadata: its current version, or the one

@@ -14,10 +14,6 @@ import (
 // listed as they ended, and jobs cut short are marked interrupted with what
 // they had copied so far.
 func TestTransferJobHistorySurvivesRestart(t *testing.T) {
-	old := jobSaveInterval
-	jobSaveInterval = 20 * time.Millisecond
-	t.Cleanup(func() { jobSaveInterval = old })
-
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	dir := t.TempDir()
 	store, err := storage.Open(dir, log)
@@ -26,6 +22,7 @@ func TestTransferJobHistorySurvivesRestart(t *testing.T) {
 	}
 	exports := newExportJobs(store, log)
 	imports := newImportJobs(store, log)
+	exports.saveEvery, imports.saveEvery = 20*time.Millisecond, 20*time.Millisecond
 	start := time.Now().UTC().Add(-time.Minute)
 	newJob := func(id string, at time.Time) *importJob {
 		return &importJob{ID: id, Bucket: "photos", Endpoint: "https://s3.example.com", Source: "exp_1",

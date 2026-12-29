@@ -158,6 +158,25 @@ export interface ObjectPage {
   nextAfter?: string;
 }
 
+/** Leaves only the files that match in a listing; folders are not listed then. */
+export interface ObjectFilter {
+  /** Lower case, without the dot. */
+  ext?: string[];
+  minSize?: number;
+  /** Changed at or after this time. */
+  since?: string;
+}
+
+/** Every current file of a bucket, trash included. */
+export interface BucketBreakdown {
+  objects: number;
+  size: number;
+  /** By extension; "" gathers the rest. */
+  extensions: Record<string, { objects: number; size: number }>;
+  largest: ObjectInfo[];
+  oldest: string | null;
+}
+
 export interface Info {
   version: string;
   commit: string;
@@ -346,7 +365,9 @@ export const api = {
 
   buckets: () => request<{ buckets: Bucket[] }>("GET", "/buckets").then((r) => r.buckets),
   bucket: (name: string) => request<Bucket>("GET", `/buckets/${enc(name)}`),
-  createBucket: (name: string, policy?: Policy) => request<Bucket>("POST", "/buckets", { name, policy }),
+  /** Created with all its settings, or not at all. */
+  createBucket: (name: string, settings: { policy?: Policy; versioning?: "Enabled"; quotaBytes?: number } = {}) =>
+    request<Bucket>("POST", "/buckets", { name, ...settings }),
   deleteBucket: (name: string, force: boolean) =>
     request<void>("DELETE", `/buckets/${enc(name)}${force ? "?force=true" : ""}`),
   setTags: (name: string, tags: Record<string, string>) => request<Bucket>("PUT", `/buckets/${enc(name)}/tags`, { tags }),
@@ -358,16 +379,21 @@ export const api = {
   setCORS: (name: string, rules: CORSRule[]) => request<Bucket>("PUT", `/buckets/${enc(name)}/cors`, { rules }),
 
   // delimiter defaults to "/" on the server; "" lists every key under prefix.
-  objects: (bucket: string, opts: { prefix?: string; delimiter?: string; after?: string; search?: string; limit?: number; deleted?: boolean }) => {
+  objects: (bucket: string, opts: { prefix?: string; delimiter?: string; after?: string; search?: string; filter?: ObjectFilter; limit?: number; deleted?: boolean }) => {
     const q = new URLSearchParams();
     if (opts.prefix) q.set("prefix", opts.prefix);
     if (opts.delimiter !== undefined) q.set("delimiter", opts.delimiter);
     if (opts.after) q.set("after", opts.after);
     if (opts.search) q.set("search", opts.search);
+    if (opts.filter?.ext) q.set("ext", opts.filter.ext.join(","));
+    if (opts.filter?.minSize) q.set("minSize", String(opts.filter.minSize));
+    if (opts.filter?.since) q.set("since", opts.filter.since);
     if (opts.limit) q.set("limit", String(opts.limit));
     if (opts.deleted) q.set("deleted", "true");
     return request<ObjectPage>("GET", `/buckets/${enc(bucket)}/objects?${q}`);
   },
+  /** Reads every file of the bucket: asked for only when shown. */
+  breakdown: (bucket: string) => request<BucketBreakdown>("GET", `/buckets/${enc(bucket)}/breakdown`),
   stat: (bucket: string, key: string, versionId?: string) =>
     request<ObjectInfo>("GET", `/buckets/${enc(bucket)}/object?key=${enc(key)}${versionId ? `&versionId=${enc(versionId)}` : ""}`),
   versions: (bucket: string, key: string) =>

@@ -173,7 +173,7 @@ func runServer(args []string) error {
 	// The console's Logs page reads the latest lines from logRing.
 	logRing := logging.NewRing(logRingSize)
 	log := slog.New(logging.Tee(logging.New(os.Stderr, cfg.LogFormat, cfg.LogLevel).Handler(), logRing))
-	startupWarnings(log, cfg)
+	startupWarnings(log, cfg, os.Environ())
 
 	var cert *server.Certificate
 	var certExpires func() time.Time
@@ -308,8 +308,8 @@ func stopOnSignal(log *slog.Logger, cancel context.CancelCauseFunc) {
 }
 
 // startupWarnings reports configuration that works but is probably a mistake.
-func startupWarnings(log *slog.Logger, cfg *config.Config) {
-	unknown := config.UnknownEnv(os.Environ())
+func startupWarnings(log *slog.Logger, cfg *config.Config, environ []string) {
+	unknown := config.UnknownEnv(environ)
 	names := make([]string, 0, len(unknown))
 	for name := range unknown {
 		names = append(names, name)

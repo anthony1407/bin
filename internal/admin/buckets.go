@@ -78,15 +78,17 @@ func (h *Handler) listBuckets(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) createBucket(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Name   string       `json:"name"`
-		Policy *auth.Policy `json:"policy"` // optional: anonymous access from the start
+		Name       string       `json:"name"`
+		Policy     *auth.Policy `json:"policy"`     // optional: anonymous access from the start
+		Versioning string       `json:"versioning"` // optional: "Enabled"
+		QuotaBytes int64        `json:"quotaBytes"` // optional; 0: no limit
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
 	setAuditBucket(r, in.Name)
 	sess := sessionOf(r)
-	owner := ""
+	bucket := storage.Bucket{Name: in.Name, CreatedBy: sess.User, Versioning: in.Versioning, QuotaBytes: in.QuotaBytes}
 	if _, user := userGrants(r); user {
 		// Users create buckets only when an admin allowed it, never public
 		// ones (anonymous access is an admin setting), and own what they create.
@@ -97,6 +99,10 @@ func (h *Handler) createBucket(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.Policy != nil && in.Policy.Mode != "private" {
 			writeError(w, http.StatusForbidden, "access_denied", "Only an administrator can make a bucket public.")
+			return
+		}
+		if in.Versioning != "" || in.QuotaBytes != 0 {
+			writeError(w, http.StatusForbidden, "access_denied", "Only an administrator can choose the versioning and quota of a bucket.")
 			return
 		}
 		limit, err := h.intSetting(r, settingUserBucketLimit, defaultUserBucketLimit)
@@ -114,36 +120,32 @@ func (h *Handler) createBucket(w http.ResponseWriter, r *http.Request) {
 				"Your account owns "+strconv.Itoa(len(owned))+" buckets, the most a user may create. Ask an administrator.")
 			return
 		}
-		owner = sess.AccessKey
+		bucket.OwnerKey = sess.AccessKey
+		// A user's bucket starts with the configured quota; an admin may change it.
+		if bucket.QuotaBytes, err = h.intSetting(r, settingUserBucketQuota, defaultUserBucketQuota); err != nil {
+			h.storageError(w, r, err)
+			return
+		}
+	}
+	if in.QuotaBytes < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_quota", "The quota must be zero (no limit) or a positive number of bytes.")
+		return
 	}
 	if in.Policy != nil {
 		if err := in.Policy.Validate(); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_policy", err.Error())
 			return
 		}
+		if in.Policy.Mode != "private" {
+			bucket.Policy = in.Policy.String()
+		}
 	}
-	if err := h.opts.Store.CreateBucketBy(r.Context(), in.Name, sess.User, owner); err != nil {
+	if err := h.opts.Store.CreateBucketWith(r.Context(), bucket); err != nil {
 		h.storageError(w, r, err)
 		return
 	}
 	h.opts.Log.Info("bucket created from the console", "bucket", in.Name, "by", sess.User)
-	if owner != "" {
-		// A user's bucket starts with the configured quota; an admin may change it.
-		quota, err := h.intSetting(r, settingUserBucketQuota, defaultUserBucketQuota)
-		if err == nil && quota > 0 {
-			err = h.opts.Store.SetBucketQuota(r.Context(), in.Name, quota)
-		}
-		if err != nil {
-			h.opts.Store.DeleteBucket(r.Context(), in.Name) // never leave it without its limit
-			h.storageError(w, r, err)
-			return
-		}
-	}
-	if in.Policy != nil && in.Policy.Mode != "private" {
-		if err := h.opts.Store.SetBucketPolicy(r.Context(), in.Name, in.Policy.String()); err != nil {
-			h.storageError(w, r, err)
-			return
-		}
+	if bucket.Policy != "" {
 		h.opts.Log.Warn("bucket opened to anonymous access from the console", "bucket", in.Name, "mode", in.Policy.Mode)
 	}
 	b, _ := h.opts.Store.GetBucket(r.Context(), in.Name)

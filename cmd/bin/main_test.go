@@ -71,6 +71,16 @@ func TestListenURLs(t *testing.T) {
 }
 
 func TestStartupWarnings(t *testing.T) {
+	// Its own environment: the one the tests run in may have BIN_ variables.
+	for environ, want := range map[string]string{
+		"BIN_REGION=eu-west-1": "", "BIN_ROOT_SECRET=x": "BIN_ROOT_SECRET is not a bin setting", "BIN_IMAGE=bin:ci": "BIN_IMAGE is not a bin setting",
+	} {
+		var logged bytes.Buffer
+		startupWarnings(slog.New(slog.NewTextHandler(&logged, nil)), &config.Config{RootSecretKey: "a-long-one-of-my-own"}, []string{environ})
+		if got := logged.String(); (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("%s: %q, want %q", environ, got, want)
+		}
+	}
 	for name, tc := range map[string]struct {
 		cfg  config.Config
 		want string // "": no warning
@@ -84,7 +94,7 @@ func TestStartupWarnings(t *testing.T) {
 		"http without TLS": {config.Config{RootSecretKey: "a-long-one-of-my-own", PublicURL: "http://s3.example.com"}, ""},
 	} {
 		var logged bytes.Buffer
-		startupWarnings(slog.New(slog.NewTextHandler(&logged, nil)), &tc.cfg)
+		startupWarnings(slog.New(slog.NewTextHandler(&logged, nil)), &tc.cfg, nil)
 		if got := logged.String(); (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
 			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}

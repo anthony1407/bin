@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 )
@@ -49,6 +50,34 @@ type ListOptions struct {
 	// Hide leaves out the keys starting with it, as if they did not exist:
 	// they neither count towards MaxKeys nor end up in NextMarker.
 	Hide string
+	// Filter leaves out the objects that do not match, in the same way. With
+	// a filter no common prefixes are listed.
+	Filter Filter
+}
+
+// Filter selects objects by what a listing knows of them. Zero fields match everything.
+type Filter struct {
+	Exts    []string  // extensions, lower case and without the dot
+	MinSize int64     // at least this many bytes
+	Since   time.Time // changed at or after
+}
+
+func (f Filter) active() bool { return len(f.Exts) > 0 || f.MinSize > 0 || !f.Since.IsZero() }
+
+func (f Filter) matches(o ObjectInfo) bool {
+	return (len(f.Exts) == 0 || slices.Contains(f.Exts, Ext(o.Key))) &&
+		o.Size >= f.MinSize && (f.Since.IsZero() || !o.ModTime.Before(f.Since))
+}
+
+// Ext returns the extension of a key's file name, lower case and without the
+// dot; "" if it has none.
+func Ext(key string) string {
+	name := key[strings.LastIndexByte(key, '/')+1:]
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 {
+		return ""
+	}
+	return strings.ToLower(name[dot+1:])
 }
 
 // ListResult is one page of a listing, in key order.
@@ -130,7 +159,7 @@ func (s *Store) ListObjects(ctx context.Context, bucket string, opts ListOptions
 						continue // keys beyond the jump target that still belong to it
 					}
 					lastPrefix = cp
-					if cp > opts.After { // a prefix equal to the resume point was already returned
+					if cp > opts.After && !opts.Filter.active() { // a prefix equal to the resume point was already returned
 						if count == opts.MaxKeys {
 							res.IsTruncated, done = true, true
 							break
@@ -143,12 +172,15 @@ func (s *Store) ListObjects(ctx context.Context, bucket string, opts ListOptions
 					break
 				}
 			}
+			o.Bucket = bucket
+			o.ModTime = fromNanos(modified)
+			if !opts.Filter.matches(o) {
+				continue
+			}
 			if count == opts.MaxKeys {
 				res.IsTruncated, done = true, true
 				break
 			}
-			o.Bucket = bucket
-			o.ModTime = fromNanos(modified)
 			res.Objects = append(res.Objects, o)
 			res.NextMarker = o.Key
 			count++
@@ -169,4 +201,70 @@ func (s *Store) ListObjects(ctx context.Context, bucket string, opts ListOptions
 		res.NextMarker = ""
 	}
 	return res, nil
+}
+
+// maxBreakdownExts bounds how many extensions a breakdown tells apart, and
+// maxExtLen how long one may be: keys are free text, and "extensions" such as
+// ".20261229-101502" would fill it with nothing useful.
+const (
+	maxBreakdownExts = 500
+	maxExtLen        = 12
+	breakdownLargest = 10
+)
+
+// Breakdown sums up the current objects of a bucket.
+type Breakdown struct {
+	Usage
+	Exts    map[string]Usage // by extension; "" gathers the rest
+	Largest []ObjectInfo     // the largest ones, largest first: Key, Size and ModTime
+	Oldest  time.Time        // when the object unchanged for longest was written; zero when empty
+}
+
+// BucketBreakdown reads every current object of the bucket, from an index that
+// holds all it needs (objects_current_usage).
+func (s *Store) BucketBreakdown(ctx context.Context, bucket string) (Breakdown, error) {
+	out := Breakdown{Exts: map[string]Usage{}}
+	bid, err := bucketID(ctx, s.read, bucket)
+	if err != nil {
+		return out, err
+	}
+	rows, err := s.read.QueryContext(ctx, `SELECT key, size, modified_at FROM objects
+		WHERE bucket_id = ? AND is_latest = 1 AND delete_marker = 0 ORDER BY key`, bid)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		o := ObjectInfo{Bucket: bucket}
+		var modified int64
+		if err := rows.Scan(&o.Key, &o.Size, &modified); err != nil {
+			return out, err
+		}
+		o.ModTime = fromNanos(modified)
+		out.Objects++
+		out.Bytes += o.Size
+		if out.Oldest.IsZero() || o.ModTime.Before(out.Oldest) {
+			out.Oldest = o.ModTime
+		}
+		ext := Ext(o.Key)
+		if _, known := out.Exts[ext]; len(ext) > maxExtLen || (!known && len(out.Exts) >= maxBreakdownExts) {
+			ext = ""
+		}
+		u := out.Exts[ext]
+		u.Objects++
+		u.Bytes += o.Size
+		out.Exts[ext] = u
+
+		if n := len(out.Largest); n < breakdownLargest || o.Size > out.Largest[n-1].Size {
+			i, _ := slices.BinarySearchFunc(out.Largest, o.Size, func(l ObjectInfo, size int64) int {
+				if l.Size >= size {
+					return -1 // after the ones as large
+				}
+				return 1
+			})
+			out.Largest = slices.Insert(out.Largest, i, o)
+			out.Largest = out.Largest[:min(len(out.Largest), breakdownLargest)]
+		}
+	}
+	return out, rows.Err()
 }

@@ -226,12 +226,12 @@ func TestUsageSearchAndDeletePrefix(t *testing.T) {
 		t.Errorf("usage: %+v, %v", u, err)
 	}
 
-	found, _ := s.SearchObjects(ctx, "photos", "", "beach", 10)
-	if len(found) != 2 || found[0].Key != "2024/Beach.jpg" || found[1].Key != "2025/beach-2.JPG" {
+	found, _ := s.SearchObjects(ctx, "photos", "beach", ListOptions{MaxKeys: 10})
+	if len(found.Objects) != 2 || found.Objects[0].Key != "2024/Beach.jpg" || found.Objects[1].Key != "2025/beach-2.JPG" {
 		t.Errorf("search: %+v", found)
 	}
-	found, _ = s.SearchObjects(ctx, "photos", "2025/", "beach", 10)
-	if len(found) != 1 {
+	found, _ = s.SearchObjects(ctx, "photos", "beach", ListOptions{Prefix: "2025/", MaxKeys: 10})
+	if len(found.Objects) != 1 {
 		t.Errorf("search in prefix: %+v", found)
 	}
 
@@ -285,8 +285,8 @@ func TestNonASCIIPrefix(t *testing.T) {
 		put(t, s, "docs", k, "x", PutOptions{})
 	}
 	for _, prefix := range []string{"Diseños/", "日本/"} {
-		found, err := s.SearchObjects(ctx, "docs", prefix, "año", 10)
-		if err != nil || len(found) != 1 || found[0].Key != prefix+"año.png" {
+		found, err := s.SearchObjects(ctx, "docs", "año", ListOptions{Prefix: prefix, MaxKeys: 10})
+		if err != nil || len(found.Objects) != 1 || found.Objects[0].Key != prefix+"año.png" {
 			t.Errorf("search under %s: %+v %v", prefix, found, err)
 		}
 	}

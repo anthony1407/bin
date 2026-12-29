@@ -43,10 +43,11 @@ import {
   X,
 } from "lucide-react";
 import Editor, { DiffEditor } from "../components/CodeEditor";
+import { categories, kindOf, objectFilter, type FilterId, type Kind } from "../lib/fileKinds";
 import { isShortcut } from "../lib/shortcuts";
 import { runningUploads, unsavedEdits } from "../lib/unsaved";
 import { planUpload, type UploadPlan } from "../lib/uploadConflicts";
-import { ApiError, api, downloadObject, readObjectText, saveObjectText, uploadFile, type Bucket, type FolderInfo, type ObjectInfo, type ObjectVersion, type ShareLink, type TransferConflict } from "../api";
+import { ApiError, api, downloadObject, readObjectText, saveObjectText, uploadFile, type Bucket, type BucketBreakdown, type FolderInfo, type ObjectInfo, type ObjectVersion, type ShareLink, type TransferConflict } from "../api";
 import { useIsAdmin } from "../auth";
 import { baseName, bytes, count, dateTime, duration, relative, timeLeft } from "../lib/format";
 import { BinMark, Button, EmptyState, Field, IconButton, Input, Modal, Spinner, cx, errorText, useCopy, useToast } from "../components/ui";
@@ -57,20 +58,6 @@ import { writeText, type TextFile } from "../lib/textFile";
 import { UploadQueue } from "../lib/uploadQueue";
 
 // --- file kinds ------------------------------------------------------------------
-
-type Kind = "image" | "video" | "audio" | "pdf" | "text" | "archive" | "code" | "other";
-
-function kindOf(key: string, contentType = ""): Kind {
-  const ext = key.slice(key.lastIndexOf(".") + 1).toLowerCase();
-  if (ext === "pdf" || contentType.includes("pdf")) return "pdf";
-  if (contentType.startsWith("image/") || ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "bmp", "ico"].includes(ext)) return "image";
-  if (contentType.startsWith("video/") || ["mp4", "webm", "mov", "m4v", "mkv"].includes(ext)) return "video";
-  if (contentType.startsWith("audio/") || ["mp3", "wav", "ogg", "flac", "m4a"].includes(ext)) return "audio";
-  if (["zip", "gz", "tgz", "tar", "7z", "rar", "xz", "zst"].includes(ext)) return "archive";
-  if (["js", "ts", "tsx", "go", "py", "rs", "java", "c", "h", "sh", "sql", "html", "css", "yml", "yaml", "toml"].includes(ext)) return "code";
-  if (contentType.startsWith("text/") || ["txt", "md", "csv", "log", "json", "xml", "ini", "conf", "env"].includes(ext)) return "text";
-  return "other";
-}
 
 function getMonacoLanguage(key: string, contentType = ""): string {
   const ext = key.slice(key.lastIndexOf(".") + 1).toLowerCase();
@@ -868,79 +855,68 @@ function DonutChart({ data, size = 160 }: { data: { label: string; value: number
   );
 }
 
-function BucketAnalyticsModal({
-  open,
-  onClose,
-  bucket,
-  objects,
-  meta,
-}: {
-  open: boolean;
-  onClose: () => void;
-  bucket: string;
-  objects: ObjectInfo[];
-  meta: Bucket | null;
-}) {
-  const breakdown = useMemo(() => {
-    const cats: { label: string; count: number; bytes: number; color: string }[] = [
-      { label: "Images", count: 0, bytes: 0, color: DONUT_COLORS[0] },
-      { label: "Video & Audio", count: 0, bytes: 0, color: DONUT_COLORS[1] },
-      { label: "Documents", count: 0, bytes: 0, color: DONUT_COLORS[2] },
-      { label: "Code & Data", count: 0, bytes: 0, color: DONUT_COLORS[3] },
-      { label: "Archives", count: 0, bytes: 0, color: DONUT_COLORS[4] },
-      { label: "Other", count: 0, bytes: 0, color: DONUT_COLORS[5] },
-    ];
-    for (const o of objects) {
-      const k = kindOf(o.key, o.contentType);
-      const idx = k === "image" ? 0 : (k === "video" || k === "audio") ? 1 : (k === "pdf" || k === "text") ? 2 : k === "code" ? 3 : k === "archive" ? 4 : 5;
-      cats[idx].count++;
-      cats[idx].bytes += o.size;
-    }
-    return cats;
-  }, [objects]);
-
-  const totalBytes = useMemo(() => objects.reduce((a, b) => a + b.size, 0) || 1, [objects]);
-  const topObjects = useMemo(() => [...objects].sort((a, b) => b.size - a.size).slice(0, 10), [objects]);
-  const avgSize = objects.length > 0 ? Math.round(totalBytes / objects.length) : 0;
-
-  // Growth projection: estimate based on average file age
-  const growthEstimate = useMemo(() => {
-    if (objects.length < 2) return null;
-    const now = Date.now();
-    const ages = objects.map((o) => now - new Date(o.lastModified).getTime()).filter((a) => a > 0);
-    if (ages.length === 0) return null;
-    const oldestMs = Math.max(...ages);
-    const daysActive = Math.max(oldestMs / 86400000, 1);
-    const bytesPerDay = totalBytes / daysActive;
-    return {
-      perDay: bytesPerDay,
-      in30d: totalBytes + bytesPerDay * 30,
-      in90d: totalBytes + bytesPerDay * 90,
+function BucketAnalyticsModal({ open, onClose, bucket, meta }: { open: boolean; onClose: () => void; bucket: string; meta: Bucket | null }) {
+  const [data, setData] = useState<BucketBreakdown | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    setData(null);
+    setError("");
+    api
+      .breakdown(bucket)
+      .then((d) => current && setData(d))
+      .catch((e) => current && setError(errorText(e)));
+    return () => {
+      current = false;
     };
-  }, [objects, totalBytes]);
+  }, [open, bucket]);
+  return (
+    <Modal open={open} onClose={onClose} title={`Storage Analytics: s3://${bucket}`} footer={<Button onClick={onClose}>Close</Button>}>
+      {data ? (
+        <BucketAnalytics data={data} meta={meta} />
+      ) : error ? (
+        <p className="py-6 text-center text-sm text-danger">{error}</p>
+      ) : (
+        <div className="flex justify-center py-10">
+          <Spinner />
+        </div>
+      )}
+    </Modal>
+  );
+}
 
-  const donutData = breakdown.map((c) => ({ label: c.label, value: c.bytes, color: c.color }));
+function BucketAnalytics({ data, meta }: { data: BucketBreakdown; meta: Bucket | null }) {
+  const breakdown = categories(data.extensions).map((c, i) => ({ ...c, color: DONUT_COLORS[i] }));
+  const totalBytes = data.size || 1;
+  const avgSize = data.objects > 0 ? Math.round(data.size / data.objects) : 0;
+  // The bucket's totals also count older versions, which are not read here.
+  const versioned = !!meta?.versioning;
+
+  // Growth projection: as if the bucket had filled evenly since its oldest file.
+  const growthEstimate = useMemo(() => {
+    if (data.objects < 2 || !data.oldest) return null;
+    const daysActive = Math.max((Date.now() - new Date(data.oldest).getTime()) / 86400000, 1);
+    const perDay = data.size / daysActive;
+    return { perDay, in30d: data.size + perDay * 30, in90d: data.size + perDay * 90 };
+  }, [data]);
+
+  const donutData = breakdown.map((c) => ({ label: c.label, value: c.size, color: c.color }));
 
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title={`Storage Analytics: s3://${bucket}`}
-      footer={<Button onClick={onClose}>Close</Button>}
-    >
       <div className="space-y-6">
         {/* Metric stats */}
         <div className="grid grid-cols-3 gap-3">
           <div className="rounded-lg border border-line bg-sunken/40 p-3 text-center">
             <span className="label-strip text-[10px] block">total stored</span>
             <span className="font-mono text-base font-bold text-ink">
-              {bytes(meta?.size ?? totalBytes)}
+              {bytes(versioned ? meta.size : data.size)}
             </span>
           </div>
           <div className="rounded-lg border border-line bg-sunken/40 p-3 text-center">
             <span className="label-strip text-[10px] block">total objects</span>
             <span className="font-mono text-base font-bold text-ink">
-              {count(meta?.objects ?? objects.length)}
+              {count(versioned ? meta.objects : data.objects)}
             </span>
           </div>
           <div className="rounded-lg border border-line bg-sunken/40 p-3 text-center">
@@ -951,18 +927,22 @@ function BucketAnalyticsModal({
           </div>
         </div>
 
+        {versioned && (
+          <p className="text-xs text-muted">The totals above include older versions of the files. Everything below counts only the current ones, those in the trash too.</p>
+        )}
+
         {/* Donut chart + Legend */}
         <div className="flex flex-col sm:flex-row items-center gap-4">
           <DonutChart data={donutData} />
           <div className="flex-1 space-y-1.5">
             <span className="label-strip text-[10px] block">type breakdown</span>
             {breakdown.map((cat) => {
-              const pct = Math.round((cat.bytes / totalBytes) * 100);
+              const pct = Math.round((cat.size / totalBytes) * 100);
               return (
                 <div key={cat.label} className="flex items-center gap-2 text-xs">
                   <span className="size-2.5 rounded-full shrink-0" style={{ backgroundColor: cat.color }} />
                   <span className="truncate text-muted">{cat.label}</span>
-                  <span className="font-mono text-[10px] text-muted ml-auto">{count(cat.count)} files</span>
+                  <span className="font-mono text-[10px] text-muted ml-auto">{count(cat.objects)} files</span>
                   <span className="font-mono font-semibold text-ink w-9 text-right">{pct}%</span>
                 </div>
               );
@@ -974,18 +954,18 @@ function BucketAnalyticsModal({
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs font-semibold text-ink">
             <span>Storage Distribution</span>
-            <span className="text-muted font-normal text-[11px] font-mono">{objects.length} files analyzed</span>
+            <span className="text-muted font-normal text-[11px] font-mono">{count(data.objects)} files analyzed</span>
           </div>
           <div className="flex h-3 w-full overflow-hidden rounded-full bg-sunken">
             {breakdown.map((cat) => {
-              const pct = (cat.bytes / totalBytes) * 100;
+              const pct = (cat.size / totalBytes) * 100;
               if (pct < 0.5) return null;
               return (
                 <div
                   key={cat.label}
                   className="h-full transition-all"
                   style={{ width: `${pct}%`, backgroundColor: cat.color }}
-                  title={`${cat.label}: ${bytes(cat.bytes)} (${Math.round(pct)}%)`}
+                  title={`${cat.label}: ${bytes(cat.size)} (${Math.round(pct)}%)`}
                 />
               );
             })}
@@ -1017,7 +997,7 @@ function BucketAnalyticsModal({
         <div className="space-y-2">
           <span className="label-strip text-[10px] block">Top 10 Largest Objects</span>
           <div className="divide-y divide-line rounded-lg border border-line text-xs font-mono max-h-52 overflow-y-auto">
-            {topObjects.map((o, idx) => (
+            {data.largest.map((o, idx) => (
               <div key={o.key} className="flex items-center justify-between p-2.5 hover:bg-sunken/40">
                 <div className="flex items-center gap-2 truncate pr-4">
                   <span className="text-muted text-[10px] w-4 shrink-0 font-bold">#{idx + 1}</span>
@@ -1029,13 +1009,12 @@ function BucketAnalyticsModal({
                 </div>
               </div>
             ))}
-            {topObjects.length === 0 && (
+            {data.largest.length === 0 && (
               <div className="p-4 text-center text-muted italic">No objects in this bucket yet</div>
             )}
           </div>
         </div>
       </div>
-    </Modal>
   );
 }
 
@@ -1855,7 +1834,7 @@ export function ExplorerPage() {
   }
   const isPublicKey = (key: string) => !!meta && publicReason(meta.policy, key).kind !== "private";
   const [viewMode, setViewMode] = useState<"list" | "grid">("list");
-  const [filterKind, setFilterKind] = useState<Kind | "large" | "today" | null>(null);
+  const [filterKind, setFilterKind] = useState<FilterId | null>(null);
   // Versioned buckets: objects of this folder whose latest version is a delete marker.
   const [showDeleted, setShowDeleted] = useState(false);
   const [deletedObjects, setDeletedObjects] = useState<ObjectInfo[] | null>(null);
@@ -1958,7 +1937,7 @@ export function ExplorerPage() {
           .then((m) => current() && setMeta(m))
           .catch((e) => current() && toast("error", errorText(e)));
       try {
-        const page = await api.objects(bucket, { prefix, after, search: search || undefined, limit: 200 });
+        const page = await api.objects(bucket, { prefix, after, search: search || undefined, filter: filterKind ? objectFilter(filterKind) : undefined, limit: 200 });
         if (!current()) return;
         // Skip the folder marker itself and, outside the trash, the trash: it
         // has its own panel, and browsing into it invites deleting from it.
@@ -1984,7 +1963,7 @@ export function ExplorerPage() {
         if (current()) setLoading(false);
       }
     },
-    [bucket, prefix, search, toast],
+    [bucket, prefix, search, filterKind, toast],
   );
 
   useEffect(() => {
@@ -2159,21 +2138,7 @@ export function ExplorerPage() {
       else n.add(k);
       return n;
     });
-  // --- filter logic ---
-  const filteredObjects = useMemo(() => {
-    if (!filterKind) return objects;
-    const now = Date.now();
-    return objects.filter((o) => {
-      if (filterKind === "large") return o.size > 100 * 1024 * 1024;
-      if (filterKind === "today") return now - new Date(o.lastModified).getTime() < 86400000;
-      return kindOf(o.key, o.contentType) === filterKind;
-    });
-  }, [objects, filterKind]);
-
-  const displayedObjects = filteredObjects;
-  const displayedPrefixes = filterKind ? [] : prefixes;
-
-  const allKeys = [...displayedPrefixes, ...displayedObjects.map((o) => o.key)];
+  const allKeys = [...prefixes, ...objects.map((o) => o.key)];
   const allSelected = allKeys.length > 0 && allKeys.every((k) => selected.has(k));
 
   // --- trash helpers ---
@@ -2281,9 +2246,9 @@ export function ExplorerPage() {
   }
 
   const access = meta ? accessLabel(meta) : null;
-  const empty = !loading && displayedObjects.length === 0 && displayedPrefixes.length === 0;
+  const empty = !loading && objects.length === 0 && prefixes.length === 0;
 
-  const FILTER_CHIPS: { id: Kind | "large" | "today"; label: string; icon: typeof FileImage }[] = [
+  const FILTER_CHIPS: { id: FilterId; label: string; icon: typeof FileImage }[] = [
     { id: "image", label: "Images", icon: FileImage },
     { id: "pdf", label: "PDFs", icon: FileText },
     { id: "video", label: "Videos", icon: FileVideo },
@@ -2448,6 +2413,7 @@ export function ExplorerPage() {
           <button
             key={chip.id}
             type="button"
+            aria-pressed={filterKind === chip.id}
             onClick={() => setFilterKind(filterKind === chip.id ? null : chip.id)}
             className={cx(
               "flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
@@ -2663,15 +2629,16 @@ export function ExplorerPage() {
       <div className="overflow-hidden rounded-card border border-line bg-surface">
         {empty ? (
           <EmptyState
-            title={search ? "Nothing matches" : trashView ? "Trash is empty" : prefix ? "This folder is empty" : "This bucket is empty"}
+            title={search || filterKind ? "Nothing matches" : trashView ? "Trash is empty" : prefix ? "This folder is empty" : "This bucket is empty"}
             body={
-              search ? `No object under this folder contains “${search}”.`
+              filterKind ? `No file ${search ? `under this folder contains “${search}” and matches` : "in this folder matches"} the filter “${FILTER_CHIPS.find((c) => c.id === filterKind)?.label}”.`
+              : search ? `No object under this folder contains “${search}”.`
               : trashView ? "Deleted files show up here, where they can be restored."
               : canWrite ? "Drop files anywhere on this page, or use the Upload button."
               : "Your account may read this bucket, not add to it."
             }
             action={
-              !search && !trashView && canWrite && (
+              !search && !filterKind && !trashView && canWrite && (
                 <Button variant="primary" icon={<Upload className="size-4" />} onClick={() => fileInput.current?.click()}>
                   Upload files
                 </Button>
@@ -2681,7 +2648,7 @@ export function ExplorerPage() {
         ) : viewMode === "grid" ? (
           <div className="p-4">
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-              {displayedPrefixes.map((p) => {
+              {prefixes.map((p) => {
                 const folderPublic = isPublicKey(p);
                 return (
                   <div
@@ -2731,7 +2698,7 @@ export function ExplorerPage() {
                   </div>
                 );
               })}
-              {displayedObjects.map((o) => {
+              {objects.map((o) => {
                 const kind = kindOf(o.key, o.contentType);
                 const Icon = kindIcons[kind];
                 const isImg = kind === "image";
@@ -2823,7 +2790,7 @@ export function ExplorerPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {displayedPrefixes.map((p) => {
+              {prefixes.map((p) => {
                 const folderPublic = isPublicKey(p);
                 const info = folderInfo[p];
                 return (
@@ -2873,7 +2840,7 @@ export function ExplorerPage() {
                   </tr>
                 );
               })}
-              {displayedObjects.map((o) => {
+              {objects.map((o) => {
                 const Icon = kindIcons[kindOf(o.key, o.contentType)];
                 const objPublic = isPublicKey(o.key);
                 return (
@@ -2931,7 +2898,7 @@ export function ExplorerPage() {
             </tbody>
           </table>
         )}
-        {loading && displayedObjects.length + displayedPrefixes.length === 0 && !empty && (
+        {loading && objects.length + prefixes.length === 0 && !empty && (
           <div className="flex justify-center py-10">
             <Spinner />
           </div>
@@ -3247,7 +3214,7 @@ export function ExplorerPage() {
           {restoreConflict && <ConflictAlert conflict={restoreConflict} where="in the original folders" bucket="this bucket" />}
         </div>
       </Modal>
-      <BucketAnalyticsModal open={analyticsOpen} onClose={() => setAnalyticsOpen(false)} bucket={bucket} objects={objects} meta={meta} />
+      <BucketAnalyticsModal open={analyticsOpen} onClose={() => setAnalyticsOpen(false)} bucket={bucket} meta={meta} />
     </div>
   );
 }

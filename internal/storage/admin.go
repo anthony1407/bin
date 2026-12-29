@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -349,39 +350,48 @@ func checkQuota(ctx context.Context, q rowsQuerier, bucketID, grow int64) error 
 
 // --- explorer helpers -------------------------------------------------------------
 
-// SearchObjects returns up to limit keys under prefix that contain term,
-// ignoring ASCII case, in key order.
-func (s *Store) SearchObjects(ctx context.Context, bucket, prefix, term string, limit int) ([]ObjectInfo, error) {
+// SearchObjects lists the keys under opts.Prefix that contain term, ignoring
+// ASCII case, in key order and in pages like ListObjects. Delimiter and
+// Deleted are not used.
+func (s *Store) SearchObjects(ctx context.Context, bucket, term string, opts ListOptions) (ListResult, error) {
+	var res ListResult
 	bid, err := bucketID(ctx, s.read, bucket)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	// The upper bound ends the scan at the end of the folder instead of the
 	// end of the bucket (as PrefixUsage, keys continuing the prefix with
 	// U+10FFFF fall outside it). substr counts characters, not bytes.
-	bound, args := "", []any{bid, prefix}
-	if prefix != "" {
-		bound, args = "AND key < ?", append(args, prefix+maxRune)
+	bound, args := "", []any{bid, opts.Prefix, opts.After}
+	if opts.Prefix != "" {
+		bound, args = "AND key < ?", append(args, opts.Prefix+maxRune)
 	}
 	rows, err := s.read.QueryContext(ctx, `SELECT key, size, etag, modified_at FROM objects
 		WHERE bucket_id = ? AND is_latest = 1 AND delete_marker = 0
-		  AND key >= ? `+bound+` AND substr(key, 1, ?) = ? AND instr(lower(key), lower(?)) > 0
-		ORDER BY key LIMIT ?`, append(args, utf8.RuneCountInString(prefix), prefix, term, limit)...)
+		  AND key >= ? AND key > ? `+bound+` AND substr(key, 1, ?) = ? AND instr(lower(key), lower(?)) > 0
+		ORDER BY key`, append(args, utf8.RuneCountInString(opts.Prefix), opts.Prefix, term)...)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	defer rows.Close()
-	var out []ObjectInfo
 	for rows.Next() {
 		o := ObjectInfo{Bucket: bucket}
 		var modified int64
 		if err := rows.Scan(&o.Key, &o.Size, &o.ETag, &modified); err != nil {
-			return nil, err
+			return res, err
 		}
 		o.ModTime = fromNanos(modified)
-		out = append(out, o)
+		if (opts.Hide != "" && strings.HasPrefix(o.Key, opts.Hide)) || !opts.Filter.matches(o) {
+			continue
+		}
+		if len(res.Objects) == opts.MaxKeys {
+			res.IsTruncated = true
+			res.NextMarker = res.Objects[len(res.Objects)-1].Key
+			break
+		}
+		res.Objects = append(res.Objects, o)
 	}
-	return out, rows.Err()
+	return res, rows.Err()
 }
 
 // DeletePrefix deletes every object whose key starts with prefix, in batches,

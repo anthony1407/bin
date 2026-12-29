@@ -136,6 +136,7 @@ func NewHandler(opts Options) http.Handler {
 	user("POST /api/v1/buckets/{bucket}/versions/restore", needWrite, h.restoreVersion)
 
 	user("GET /api/v1/buckets/{bucket}/objects", needRead, h.listObjects)
+	user("GET /api/v1/buckets/{bucket}/breakdown", needRead, h.bucketBreakdown)
 	user("DELETE /api/v1/buckets/{bucket}/objects", needWrite, h.deleteObjects)
 	user("POST /api/v1/buckets/{bucket}/trash", needWrite, h.trashObjects)
 	user("POST /api/v1/buckets/{bucket}/trash/restore", needWrite, h.restoreObjects)
