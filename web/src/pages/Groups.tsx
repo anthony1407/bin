@@ -8,12 +8,13 @@ import { MultiSelect } from "../components/Select";
 interface Draft {
   name: string;
   description: string;
-  buckets: string[];
+  allBuckets: boolean;
+  buckets: string[]; // without allBuckets; none: no access
   readOnly: boolean;
   members: string[];
 }
 
-const emptyDraft: Draft = { name: "", description: "", buckets: [], readOnly: false, members: [] };
+const emptyDraft: Draft = { name: "", description: "", allBuckets: true, buckets: [], readOnly: false, members: [] };
 
 const NAME_RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -52,7 +53,7 @@ export function GroupsPage() {
 
   function openEdit(g: Group) {
     setEditing(g);
-    setDraft({ name: g.name, description: g.description, buckets: g.buckets, readOnly: g.readOnly, members: g.members });
+    setDraft({ name: g.name, description: g.description, allBuckets: g.allBuckets, buckets: g.buckets, readOnly: g.readOnly, members: g.members });
     setFormOpen(true);
     setNameTouched(false);
     setServerNameError("");
@@ -76,6 +77,7 @@ export function GroupsPage() {
       if (editing) {
         await api.updateGroup(editing.name, {
           description: draft.description,
+          allBuckets: draft.allBuckets,
           buckets: draft.buckets,
           readOnly: draft.readOnly,
           members: draft.members,
@@ -178,8 +180,10 @@ export function GroupsPage() {
                   </td>
                   <td className="hidden py-3 pr-3 md:table-cell">
                     <div className="flex flex-wrap items-center gap-1">
-                      {g.buckets.length === 0 ? (
+                      {g.allBuckets ? (
                         <span className="text-xs">All buckets</span>
+                      ) : g.buckets.length === 0 ? (
+                        <span className="text-xs text-warn">No buckets</span>
                       ) : (
                         g.buckets.map((b) => (
                           <span key={b} className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px]">
@@ -287,14 +291,28 @@ export function GroupsPage() {
           </Field>
           <div>
             <span className="mb-1.5 block text-sm font-medium text-ink">Buckets</span>
+            <label className="mb-2 flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                name="all-buckets"
+                checked={draft.allBuckets}
+                onChange={(e) => setDraft({ ...draft, allBuckets: e.target.checked, buckets: [] })}
+                className="size-4 accent-[var(--accent)]"
+              />
+              All buckets, future ones included
+            </label>
             <MultiSelect
               aria-label="Buckets"
+              disabled={draft.allBuckets}
               values={draft.buckets}
               onChange={(buckets) => setDraft({ ...draft, buckets })}
               options={buckets.map((b) => ({ value: b.name, label: b.name }))}
-              noneLabel="All buckets"
+              noneLabel={draft.allBuckets ? "All buckets" : "No buckets"}
               mono
             />
+            {!draft.allBuckets && draft.buckets.length === 0 && (
+              <p className="mt-1 text-xs text-warn">The group gives its members no access until you choose its buckets.</p>
+            )}
           </div>
           <label className="flex items-center gap-2 text-sm">
             <input

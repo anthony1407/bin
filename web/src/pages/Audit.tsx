@@ -1,23 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { Download, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { api, type AccessKey, type AuditEntry, type AuditFilter } from "../api";
-import { bytes, dateTime, relative } from "../lib/format";
+import { auditCsv } from "../lib/auditExport";
+import { bytes, count, dateTime, relative } from "../lib/format";
 import { Badge, Button, EmptyState, IconButton, Input, PageHeader, Spinner, cx, errorText, useToast } from "../components/ui";
 import { Select } from "../components/Select";
 
 const PAGE = 100;
 
-/** Quotes a CSV field when needed. */
-function csvField(v: string | number | undefined): string {
-  const s = String(v ?? "");
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
+// The most entries the server gives at a time.
+const EXPORT_PAGE = 500;
 
-function exportCsv(entries: AuditEntry[]) {
-  const cols: (keyof AuditEntry)[] = ["at", "source", "actor", "action", "bucket", "resource", "size", "status", "error", "remote", "requestId"];
-  const lines = [cols.join(","), ...entries.map((e) => cols.map((c) => csvField(e[c])).join(","))];
-  const href = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }));
+function saveCsv(parts: string[]) {
+  const href = URL.createObjectURL(new Blob(parts, { type: "text/csv" }));
   const a = document.createElement("a");
   a.href = href;
   a.download = `bin-audit-${new Date().toISOString().slice(0, 10)}.csv`;
@@ -41,17 +37,23 @@ export function AuditPage() {
   const [params, setParams] = useSearchParams();
   const actor = params.get("actor") ?? "";
 
+  // Only the latest request may fill the page: a slow answer to the filters
+  // before would otherwise replace the current ones.
+  const loadSeq = useRef(0);
   const load = useCallback(
     async (before?: number) => {
+      const seq = ++loadSeq.current;
+      const current = () => seq === loadSeq.current;
       setLoading(true);
       try {
         const page = await api.audit({ source, actor, failed, q: query, before, limit: PAGE });
+        if (!current()) return;
         setEntries((prev) => (before && prev ? [...prev, ...page.entries] : page.entries));
         setNext(page.nextBefore);
       } catch (e) {
-        toast("error", errorText(e));
+        if (current()) toast("error", errorText(e));
       } finally {
-        setLoading(false);
+        if (current()) setLoading(false);
       }
     },
     [source, actor, failed, query, toast],
@@ -60,6 +62,25 @@ export function AuditPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Every entry that matches the filters, not only the ones on the screen.
+  const [exported, setExported] = useState<number | null>(null); // so far, while exporting
+  const exporting = useRef<AbortController>(undefined);
+  useEffect(() => () => exporting.current?.abort(), []);
+  async function exportAll() {
+    const abort = (exporting.current = new AbortController());
+    setExported(0);
+    try {
+      const csv = await auditCsv((before) => api.audit({ source, actor, failed, q: query, before, limit: EXPORT_PAGE }), abort.signal, setExported);
+      if (!csv) return;
+      saveCsv(csv.parts);
+      toast("ok", `${count(csv.rows)} entries exported.`);
+    } catch (e) {
+      if (!abort.signal.aborted) toast("error", `Nothing was exported: ${errorText(e)}`);
+    } finally {
+      setExported(null);
+    }
+  }
   useEffect(() => {
     api.accessKeys().then(setKeys).catch(() => {});
   }, []);
@@ -79,8 +100,13 @@ export function AuditPage() {
         subtitle="Who changed what, from the console and the S3 API. Sign-ins, changes (with the size of uploads) and refused requests are recorded; downloads only when turned on in Configuration → Audit & Logging."
         actions={
           <>
-            <Button icon={<Download className="size-4" />} disabled={!entries?.length} onClick={() => entries && exportCsv(entries)}>
-              Export CSV
+            <Button
+              icon={exported === null ? <Download className="size-4" /> : <X className="size-4" />}
+              disabled={exported === null && !entries?.length}
+              title={exported === null ? "Every entry that matches the filters" : undefined}
+              onClick={() => (exported === null ? exportAll() : exporting.current?.abort())}
+            >
+              {exported === null ? "Export CSV" : `Cancel (${count(exported)} so far)`}
             </Button>
             <IconButton label="Refresh" onClick={() => load()}>
               <RefreshCw className={cx("size-4", loading && "animate-spin")} />

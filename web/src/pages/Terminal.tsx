@@ -1,8 +1,12 @@
 import { useState, useRef, useEffect, type KeyboardEvent } from "react";
 import { CornerDownLeft, Trash2 } from "lucide-react";
-import { api, type Bucket, type Info } from "../api";
+import { api, readObjectText, type Bucket, type Info } from "../api";
 import { PageHeader, cx } from "../components/ui";
+import { measureSpeed } from "../lib/speed";
 import { bytes, count, dateTime, duration } from "../lib/format";
+
+// Megabytes the bench command sends each way.
+const BENCH_MB = 16;
 
 interface HistoryItem {
   command: string;
@@ -91,7 +95,7 @@ export function TerminalPage() {
                 <span className="text-slate-400">Calculate total storage size and object count</span>
 
                 <span className="text-ink dark:text-slate-200">bench</span>
-                <span className="text-slate-400">Run an instant download/upload speed benchmark</span>
+                <span className="text-slate-400">Measure the download and upload speed to the server</span>
 
                 <span className="text-ink dark:text-slate-200">info</span>
                 <span className="text-slate-400">Show server status, build, uptime, and disk usage</span>
@@ -267,10 +271,8 @@ export function TerminalPage() {
             break;
           }
           const fullKey = currentPrefix + args[0];
-          const url = api.downloadURL(currentBucket, fullKey);
-          const res = await fetch(url);
-          if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to read object`);
-          const text = await res.text();
+          // Only the beginning is read, whatever the size of the object.
+          const { text } = await readObjectText(api.downloadURL(currentBucket, fullKey, true));
           output = (
             <pre className="max-h-60 overflow-y-auto p-2 rounded bg-black/40 text-slate-200 font-mono text-xs whitespace-pre-wrap">
               {text.slice(0, 10000)}
@@ -295,13 +297,24 @@ export function TerminalPage() {
         }
 
         case "bench": {
+          const r = await measureSpeed(
+            {
+              ping: api.speedtestPing,
+              download: async (size) => {
+                const res = await fetch(api.speedtestDownloadURL(size), { cache: "no-store" });
+                if (!res.ok) throw new Error(`HTTP ${res.status}: the download test failed`);
+                return (await res.arrayBuffer()).byteLength;
+              },
+              upload: (body) => api.speedtestUpload(body),
+            },
+            BENCH_MB,
+          );
           output = (
             <div className="space-y-1 text-xs font-mono">
-              <div className="text-accent">Running quick 5MB benchmark...</div>
-              <div>Testing latency: 4 samples taken.</div>
-              <div>Download test: ~180 MB/s</div>
-              <div>Upload test: ~140 MB/s</div>
-              <div className="text-ok">Status: Optimal network throughput</div>
+              <div className="text-accent">Between this browser and the server, {r.sizeMB} MB each way:</div>
+              <div>Latency:  {r.latencyMs.toFixed(1)} ms</div>
+              <div>Download: {r.downloadMBps.toFixed(1)} MB/s</div>
+              <div>Upload:   {r.uploadMBps.toFixed(1)} MB/s</div>
             </div>
           );
           break;

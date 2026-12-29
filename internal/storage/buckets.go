@@ -194,6 +194,16 @@ func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM replication_rules WHERE bucket = ?`, name); err != nil {
 			return err
 		}
+		// Nor the access that keys and groups had to this one. A scope left with
+		// no bucket gives no access: only "all" gives every bucket.
+		for _, table := range []string{"access_keys", "groups"} {
+			if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET scope = json_set(scope, '$.buckets',
+					json((SELECT json_group_array(value) FROM json_each(scope, '$.buckets') WHERE value <> ?1)))
+				WHERE CASE WHEN json_valid(scope) THEN EXISTS (
+					SELECT 1 FROM json_each(scope, '$.buckets') WHERE value = ?1) END`, name); err != nil {
+				return err
+			}
+		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM buckets WHERE id = ?`, id)
 		return err
 	})

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Check, Copy, FileText, Plus, Search, ShieldCheck, Trash2 } from "lucide-react";
 import Editor from "../components/CodeEditor";
 import { Link } from "react-router";
-import { Button, ComingSoon, Field, IconButton, Input, Modal, useToast } from "../components/ui";
+import { Button, ComingSoon, Field, IconButton, Input, Modal, useCopy, useToast } from "../components/ui";
 
 interface PolicyItem {
   name: string;
@@ -111,7 +111,7 @@ export function PoliciesPage() {
   const [newName, setNewName] = useState("");
   const [newNameError, setNewNameError] = useState("");
   const [newContent, setNewContent] = useState(DEFAULT_POLICIES[2].content);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   const toast = useToast();
 
   const filtered = policies.filter((p) =>
@@ -155,11 +155,7 @@ export function PoliciesPage() {
   }
 
   function copyText(text: string) {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      toast("ok", "Policy copied to clipboard.");
-      setTimeout(() => setCopied(false), 1500);
-    });
+    copy(text, { done: "Policy copied to clipboard." });
   }
 
   return (

@@ -1,6 +1,6 @@
 import { createContext, startTransition, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
-import { api, setUnauthorizedHandler, type Session } from "./api";
+import { ApiError, api, setUnauthorizedHandler, type Session } from "./api";
 
 interface AuthState {
   session: Session | null;
@@ -11,6 +11,7 @@ interface AuthState {
   signInLDAP: (username: string, password: string, to: string) => Promise<void>;
   /** Turns on a user's console access (access key + secret key once), signs in, shows `to`. */
   activate: (accessKey: string, secretKey: string, password: string, to: string, totp?: string) => Promise<void>;
+  /** Fails, still signed in, when the server could not end the session. */
   signOut: () => Promise<void>;
 }
 
@@ -71,7 +72,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [finish],
   );
   const signOut = useCallback(async () => {
-    await api.logout().catch(() => {});
+    try {
+      await api.logout();
+    } catch (e) {
+      // Leaving the panel now would hide that the session still works.
+      if (!(e instanceof ApiError && e.status === 401)) throw e;
+    }
     setSession(null);
   }, []);
 

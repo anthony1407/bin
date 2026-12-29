@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Link, useBlocker, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   Archive,
   BarChart3,
@@ -43,13 +43,18 @@ import {
   X,
 } from "lucide-react";
 import Editor, { DiffEditor } from "../components/CodeEditor";
-import { ApiError, api, downloadObject, uploadFile, type Bucket, type FolderInfo, type ObjectInfo, type ObjectVersion, type ShareLink, type TransferConflict } from "../api";
+import { isShortcut } from "../lib/shortcuts";
+import { runningUploads, unsavedEdits } from "../lib/unsaved";
+import { planUpload, type UploadPlan } from "../lib/uploadConflicts";
+import { ApiError, api, downloadObject, readObjectText, saveObjectText, uploadFile, type Bucket, type FolderInfo, type ObjectInfo, type ObjectVersion, type ShareLink, type TransferConflict } from "../api";
 import { useIsAdmin } from "../auth";
 import { baseName, bytes, count, dateTime, duration, relative, timeLeft } from "../lib/format";
-import { BinMark, Button, EmptyState, Field, IconButton, Input, Modal, Spinner, cx, errorText, useToast } from "../components/ui";
+import { BinMark, Button, EmptyState, Field, IconButton, Input, Modal, Spinner, cx, errorText, useCopy, useToast } from "../components/ui";
 import { Select } from "../components/Select";
 import { accessLabel } from "./Buckets";
-import { publicReason, publicURL, withPublic, type PublicReason } from "../lib/publicAccess";
+import { publicReason, publicURL, stillPublic, withPublic, type PublicReason } from "../lib/publicAccess";
+import { writeText, type TextFile } from "../lib/textFile";
+import { UploadQueue } from "../lib/uploadQueue";
 
 // --- file kinds ------------------------------------------------------------------
 
@@ -104,47 +109,37 @@ const kindIcons: Record<Kind, typeof File> = {
 
 // --- uploads ---------------------------------------------------------------------------
 
-interface UploadJob {
-  id: number;
-  name: string;
-  size: number;
-  sent: number;
-  state: "uploading" | "done" | "error" | "cancelled";
-  error?: string;
-  abort: AbortController;
-}
-
 // Deleted files are moved under this prefix, from where they can be restored.
 const TRASH = ".trash/";
 
-// Once every upload has finished the panel closes itself: soon when all went
-// well, later when something failed (so the error can be read), and never
-// while the pointer is over it.
+// Files sent at the same time; the rest wait in the queue.
+const UPLOADS_AT_ONCE = 4;
+const stateLabels = { queued: "Waiting", uploading: "Uploading", done: "Done", error: "Failed", cancelled: "Cancelled" } as const;
+
+// Once every upload has finished the panel closes itself, unless some failed
+// or the pointer is over it.
 const CLOSE_AFTER_MS = 4000;
-const CLOSE_AFTER_FAILURE_MS = 10000;
 const FADE_MS = 300;
 
-function UploadPanel({ jobs, onClear }: { jobs: UploadJob[]; onClear: () => void }) {
+function UploadPanel({ queue }: { queue: UploadQueue<globalThis.File> }) {
+  const { total, pending, done, failed, cancelled, rows } = useSyncExternalStore(queue.subscribe, queue.getSummary);
   const [hover, setHover] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const onClearRef = useRef(onClear);
-  onClearRef.current = onClear;
-  const active = jobs.filter((j) => j.state === "uploading").length;
-  const failed = jobs.some((j) => j.state === "error");
 
   useEffect(() => {
     setLeaving(false);
-    if (jobs.length === 0 || active > 0 || hover) return;
-    const t = setTimeout(() => setLeaving(true), failed ? CLOSE_AFTER_FAILURE_MS : CLOSE_AFTER_MS);
+    if (total === 0 || pending > 0 || failed > 0 || hover) return;
+    const t = setTimeout(() => setLeaving(true), CLOSE_AFTER_MS);
     return () => clearTimeout(t);
-  }, [jobs, active, hover, failed]);
+  }, [total, pending, failed, hover]);
   useEffect(() => {
     if (!leaving) return;
-    const t = setTimeout(() => onClearRef.current(), FADE_MS);
+    const t = setTimeout(() => queue.clear(), FADE_MS);
     return () => clearTimeout(t);
-  }, [leaving]);
+  }, [leaving, queue]);
 
-  if (jobs.length === 0) return null;
+  if (total === 0) return null;
+  const outcome = [`${count(done)} uploaded`, failed > 0 && `${count(failed)} failed`, cancelled > 0 && `${count(cancelled)} cancelled`].filter(Boolean).join(", ");
   return (
     <div
       onMouseEnter={() => setHover(true)}
@@ -155,29 +150,39 @@ function UploadPanel({ jobs, onClear }: { jobs: UploadJob[]; onClear: () => void
         leaving && "translate-y-2 opacity-0",
       )}
     >
-      <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
-        <span className="text-sm font-medium">{active ? `Uploading ${active} file${active > 1 ? "s" : ""}…` : "Uploads finished"}</span>
-        {!active && (
-          <IconButton label="Close" onClick={onClear} className="size-7">
+      <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5">
+        <div className="text-sm font-medium" role="status">
+          {pending > 0 ? `Uploading ${count(total - pending)} of ${count(total)}…` : failed + cancelled > 0 ? "Uploads ended" : "Uploads finished"}
+          {(failed > 0 || (pending === 0 && total > 1)) && (
+            <div className={cx("text-xs font-normal", failed > 0 ? "text-danger" : "text-muted")}>{pending > 0 ? `${count(failed)} failed so far` : outcome}</div>
+          )}
+        </div>
+        {pending > 0 ? (
+          total > 1 && (
+            <button className="text-xs text-muted hover:text-danger" onClick={() => queue.cancel()}>
+              Cancel all
+            </button>
+          )
+        ) : (
+          <IconButton label="Close" onClick={() => queue.clear()} className="size-7">
             <X className="size-4" />
           </IconButton>
         )}
       </div>
       <ul className="max-h-64 divide-y divide-line overflow-y-auto">
-        {jobs.map((j) => {
-          const pct = j.size ? Math.round((j.sent / j.size) * 100) : 100;
+        {rows.map((j) => {
+          const pct = j.size ? Math.round((j.sent / j.size) * 100) : j.state === "done" ? 100 : 0;
+          const open = j.state === "queued" || j.state === "uploading";
           return (
             <li key={j.id} className="px-4 py-2.5">
               <div className="flex items-center justify-between gap-3 text-sm">
                 <span className="truncate font-mono text-xs">{j.name}</span>
-                {j.state === "uploading" ? (
-                  <button className="text-xs text-muted hover:text-danger" onClick={() => j.abort.abort()}>
+                {open ? (
+                  <button className="text-xs text-muted hover:text-danger" onClick={() => queue.cancel(j.id)}>
                     Cancel
                   </button>
                 ) : (
-                  <span className={cx("text-xs", j.state === "done" ? "text-ok" : "text-danger")}>
-                    {j.state === "done" ? "Done" : j.state === "cancelled" ? "Cancelled" : "Failed"}
-                  </span>
+                  <span className={cx("text-xs", j.state === "done" ? "text-ok" : "text-danger")}>{stateLabels[j.state]}</span>
                 )}
               </div>
               <div className="mt-1.5 flex items-center gap-2">
@@ -188,13 +193,14 @@ function UploadPanel({ jobs, onClear }: { jobs: UploadJob[]; onClear: () => void
                   />
                 </div>
                 <span className="num w-20 text-right text-[11px] text-muted">
-                  {j.state === "uploading" ? `${pct}% of ${bytes(j.size)}` : bytes(j.size)}
+                  {j.state === "queued" ? stateLabels.queued : j.state === "uploading" ? `${pct}% of ${bytes(j.size)}` : bytes(j.size)}
                 </span>
               </div>
               {j.error && <div className="mt-1 text-xs text-danger">{j.error}</div>}
             </li>
           );
         })}
+        {total > rows.length && <li className="px-4 py-2.5 text-xs text-muted">and {count(total - rows.length)} more</li>}
       </ul>
     </div>
   );
@@ -217,13 +223,6 @@ const CUSTOM_UNITS = [
   { value: "3600", label: "hours" },
   { value: "86400", label: "days" },
 ];
-
-function copyLink(url: string, toast: ReturnType<typeof useToast>) {
-  navigator.clipboard.writeText(url).then(
-    () => toast("ok", "Link copied."),
-    () => toast("error", "Could not copy the link."),
-  );
-}
 
 /**
  * Creates share links for one object and lists its live ones, each with the
@@ -253,6 +252,7 @@ function ShareModal({
   const [max, setMax] = useState(7 * 86400);
   const [now, setNow] = useState(Date.now());
   const toast = useToast();
+  const { copy } = useCopy();
 
   const reloadLinks = useCallback(async () => {
     if (!object) return;
@@ -369,7 +369,7 @@ function ShareModal({
               <div className="text-sm font-medium text-ok">Link created</div>
               <div className="flex gap-2">
                 <Input mono readOnly value={created.url} onFocus={(e) => e.target.select()} className="text-xs" />
-                <Button icon={<Copy className="size-4" />} onClick={() => copyLink(created.url, toast)}>
+                <Button icon={<Copy className="size-4" />} onClick={() => copy(created.url, { done: "Link copied." })}>
                   Copy
                 </Button>
               </div>
@@ -472,7 +472,7 @@ function ShareModal({
                       </div>
                     </div>
                     {l.url && (
-                      <IconButton label="Copy link" onClick={() => copyLink(l.url!, toast)}>
+                      <IconButton label="Copy link" onClick={() => copy(l.url!, { done: "Link copied." })}>
                         <Copy className="size-3.5" />
                       </IconButton>
                     )}
@@ -492,22 +492,27 @@ function ShareModal({
 
 // --- detail drawer -----------------------------------------------------------------------
 
-const MAX_PREVIEW_BYTES = 512 * 1024; // 512 KiB text/code preview limit
-
+/**
+ * A text or code file, read-only or, with `editIn`, editable in place. Only a
+ * whole file that is UTF-8 text can be edited: saving replaces the object.
+ */
 function MonacoPreview({
-  bucket,
+  editIn,
   url,
   objectKey,
   contentType,
   onSaved,
 }: {
-  bucket?: string;
+  /** The bucket to save edits to; without it the file is only shown. */
+  editIn?: string;
   url: string;
   objectKey: string;
   contentType: string;
   onSaved?: () => void;
 }) {
-  const [content, setContent] = useState<string | null>(null);
+  // What is stored, and the ETag it was read with.
+  const [file, setFile] = useState<(TextFile & { etag: string }) | null>(null);
+  const [failure, setFailure] = useState("");
   const [currentVal, setCurrentVal] = useState<string>("");
   const [isEditing, setIsEditing] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
@@ -515,45 +520,62 @@ function MonacoPreview({
   const toast = useToast();
 
   useEffect(() => {
-    fetch(url, { headers: { Range: `bytes=0-${MAX_PREVIEW_BYTES - 1}` } })
-      .then((r) => r.text())
-      .then((txt) => {
-        setContent(txt);
-        setCurrentVal(txt);
+    let stale = false;
+    readObjectText(url)
+      .then((f) => {
+        if (stale) return;
+        setFile(f);
+        setCurrentVal(f.text);
       })
-      .catch(() => {
-        setContent("(preview unavailable)");
-        setCurrentVal("");
-      });
+      .catch((e) => !stale && setFailure(errorText(e)));
+    return () => {
+      stale = true;
+    };
   }, [url]);
 
+  const isDirty = isEditing && !!file && currentVal !== file.text;
+  // Closing, switching or leaving asks first while there are changes.
+  const owner = useId();
+  useEffect(() => {
+    unsavedEdits.set(owner, isDirty ? `your changes to ${baseName(objectKey)}` : undefined);
+    return () => unsavedEdits.set(owner);
+  }, [owner, isDirty, objectKey]);
+
   async function handleSave() {
-    if (!bucket) return;
+    if (!editIn || !file || !isDirty || saving) return;
     setSaving(true);
     try {
-      const blob = new Blob([currentVal], { type: contentType || "text/plain" });
-      const f = Object.assign(blob, { name: baseName(objectKey) }) as unknown as File;
-      const abortCtrl = new AbortController();
-      await uploadFile(bucket, objectKey, f, () => {}, abortCtrl.signal);
-      setContent(currentVal);
+      const saved = await saveObjectText(editIn, objectKey, writeText(currentVal, file.bom), file.etag);
+      setFile({ ...file, text: currentVal, etag: saved.etag });
       setIsEditing(false);
       setShowDiff(false);
       toast("ok", `Saved changes to ${baseName(objectKey)} on S3.`);
       onSaved?.();
-    } catch (e: any) {
-      toast("error", e.message || "Failed to save file.");
+    } catch (e) {
+      toast("error", errorText(e));
     } finally {
       setSaving(false);
     }
   }
 
-  if (content === null) return <Spinner className="m-6" />;
+  if (failure) return <div className="p-4 text-sm text-danger">The file could not be read: {failure}</div>;
+  if (file === null) return <Spinner className="m-6" />;
+  const content = file.text;
   const lang = getMonacoLanguage(objectKey, contentType);
-  const isDirty = isEditing && currentVal !== content;
 
   return (
-    <div className="overflow-hidden rounded-md border border-line">
-      {bucket && (
+    <div
+      className="overflow-hidden rounded-md border border-line"
+      // Ctrl+S / Cmd+S saves, wherever the focus is in the editor or its toolbar.
+      onKeyDownCapture={(e) => {
+        if (!isEditing || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "s") return;
+        e.preventDefault();
+        e.stopPropagation();
+        handleSave();
+      }}
+    >
+      {file.locked && <div className="border-b border-line bg-warn-soft px-3 py-2 text-xs text-warn">{file.locked}</div>}
+      {editIn && !file.locked && (
         <div className="flex items-center justify-between border-b border-line bg-sunken/60 px-3 py-1.5 text-xs">
           <div className="flex items-center gap-2">
             <span className="font-mono text-[10px] text-accent uppercase font-bold">{lang}</span>
@@ -602,6 +624,7 @@ function MonacoPreview({
                 <Button
                   variant="primary"
                   busy={saving}
+                  disabled={!isDirty}
                   icon={<Save className="size-3" />}
                   onClick={handleSave}
                   className="h-6 px-2 text-[11px]"
@@ -638,18 +661,8 @@ function MonacoPreview({
               if (isEditing) setCurrentVal(v || "");
             }}
             theme="vs-dark"
-            onMount={(editor) => {
-              // Ctrl+S / Cmd+S → save
-              editor.addCommand(
-                // eslint-disable-next-line no-bitwise
-                (window.navigator.platform.includes("Mac") ? 2048 : 2048) | 49, // CtrlCmd + S
-                () => {
-                  if (isEditing && bucket) handleSave();
-                },
-              );
-            }}
             options={{
-              readOnly: !isEditing,
+              readOnly: !isEditing || saving, // what is typed while saving would be lost
               minimap: { enabled: false },
               scrollBeyondLastLine: false,
               fontSize: 12,
@@ -669,11 +682,13 @@ function Preview({
   bucket,
   object,
   compact,
+  canWrite,
   onSaved,
 }: {
   bucket: string;
   object: ObjectInfo;
   compact?: boolean;
+  canWrite?: boolean;
   onSaved?: () => void;
 }) {
   const kind = kindOf(object.key, object.contentType);
@@ -688,7 +703,8 @@ function Preview({
   else if ((kind === "text" || kind === "code") && object.size > 0)
     body = (
       <MonacoPreview
-        bucket={bucket}
+        key={url}
+        editIn={canWrite ? bucket : undefined}
         url={url}
         objectKey={object.key}
         contentType={object.contentType ?? ""}
@@ -727,13 +743,13 @@ function FullscreenPreview({ bucket, object, onClose }: { bucket: string; object
   else if (kind === "text" || kind === "code")
     body = (
       <div className="h-[85vh] w-full max-w-5xl overflow-hidden rounded-lg border border-line">
-        <MonacoPreview url={url} objectKey={object.key} contentType={object.contentType ?? ""} />
+        <MonacoPreview key={url} url={url} objectKey={object.key} contentType={object.contentType ?? ""} />
       </div>
     );
   else body = <div className="text-muted">No preview available</div>;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm" onClick={onClose}>
+    <div role="dialog" aria-modal="true" aria-label={`Preview of ${baseName(object.key)}`} className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm" onClick={onClose}>
       <div className="relative" onClick={(e) => e.stopPropagation()}>
         <button
           onClick={onClose}
@@ -752,15 +768,12 @@ function FullscreenPreview({ bucket, object, onClose }: { bucket: string; object
 
 // --- metadata / tags editor (inline in detail) ----------------------------------------
 
-function MetadataEditor({ metadata, onCopy }: { metadata: Record<string, string>; onCopy: () => void }) {
+function MetadataEditor({ metadata }: { metadata: Record<string, string> }) {
   const entries = Object.entries(metadata);
-  const toast = useToast();
+  const { copy } = useCopy();
 
   function copyAll() {
-    navigator.clipboard.writeText(JSON.stringify(metadata, null, 2)).then(() => {
-      toast("ok", "Metadata copied.");
-      onCopy();
-    });
+    copy(JSON.stringify(metadata, null, 2), { done: "Metadata copied." });
   }
 
   if (entries.length === 0) {
@@ -1037,13 +1050,13 @@ interface DiffFile {
 
 const shortVersion = (id: string) => (id === "null" ? "null" : id.slice(0, 8));
 
-/** Lists the files a transfer or a restore would replace. */
-function ConflictAlert({ conflict, where, bucket }: { conflict: TransferConflict; where: string; bucket: string }) {
-  const n = conflict.conflicts.length;
+/** Lists the files an upload, a transfer or a restore would replace; `total` when it is known exactly. */
+function ConflictAlert({ conflict, total, where, bucket }: { conflict: Pick<TransferConflict, "conflicts" | "more">; total?: number; where: string; bucket: string }) {
+  const n = total ?? conflict.conflicts.length;
   return (
     <div role="alert" className="rounded-md border border-danger/30 bg-danger-soft p-3 text-xs">
       <p className="font-semibold text-danger">
-        {conflict.more ? "More than " : ""}
+        {conflict.more && total === undefined ? "More than " : ""}
         {count(n)} file{n === 1 ? "" : "s"} already exist{n === 1 ? "s" : ""} {where} and will be replaced.
       </p>
       <ul className="mt-2 max-h-32 space-y-0.5 overflow-y-auto font-mono text-ink">
@@ -1052,6 +1065,7 @@ function ConflictAlert({ conflict, where, bucket }: { conflict: TransferConflict
             {k}
           </li>
         ))}
+        {n > conflict.conflicts.length && <li className="text-muted">and {count(n - conflict.conflicts.length)} more</li>}
       </ul>
       <p className="mt-2 text-muted">Replaced files do not go to the Trash. They can only be recovered if {bucket} has versioning on.</p>
     </div>
@@ -1280,7 +1294,7 @@ function PublicAccess({
   busy: boolean;
   onChange: (on: boolean) => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   const isPublic = reason.kind !== "private";
   const url = s3Endpoint ? publicURL(s3Endpoint, bucket, objectKey) : "";
 
@@ -1316,12 +1330,7 @@ function PublicAccess({
           <IconButton
             label={copied ? "Copied" : "Copy URL"}
             className="size-8 shrink-0"
-            onClick={() =>
-              navigator.clipboard.writeText(url).then(() => {
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1500);
-              })
-            }
+            onClick={() => copy(url)}
           >
             {copied ? <Check className="size-4 text-ok" /> : <Copy className="size-4" />}
           </IconButton>
@@ -1341,6 +1350,7 @@ function Detail({
   onVersionsChanged,
   publicAccess,
   canWrite = true,
+  leaveEditor,
 }: {
   bucket: string;
   objectKey: string;
@@ -1354,6 +1364,8 @@ function Detail({
   publicAccess?: { reason: PublicReason; s3Endpoint: string; busy: boolean; onChange: (on: boolean) => void };
   /** False in a bucket the session may only read: no delete. */
   canWrite?: boolean;
+  /** Does it at once, or after asking if text being edited would be lost. */
+  leaveEditor: (go: () => void) => void;
 }) {
   const [info, setInfo] = useState<ObjectInfo | null>(null);
   const [confirm, setConfirm] = useState(false);
@@ -1362,6 +1374,7 @@ function Detail({
   const [tab, setTab] = useState<DetailTab>("preview");
   const [fullscreen, setFullscreen] = useState(false);
   const toast = useToast();
+  const { copy } = useCopy();
 
   async function download(o: ObjectInfo) {
     setDownloaded(0);
@@ -1396,15 +1409,20 @@ function Detail({
 
   // A deleted object of a versioned bucket has no current version, only its history.
   const [gone, setGone] = useState(false);
+  // A late answer about the object shown before must not replace this one's.
+  const shown = useRef("");
+  shown.current = `${bucket}/${objectKey}`;
   const refresh = useCallback(
     () =>
       api
         .stat(bucket, objectKey)
         .then((i) => {
+          if (shown.current !== `${bucket}/${objectKey}`) return;
           setInfo(i);
           setGone(false);
         })
         .catch((e) => {
+          if (shown.current !== `${bucket}/${objectKey}`) return;
           if (e instanceof ApiError && e.status === 404) {
             setInfo(null);
             setGone(true);
@@ -1466,7 +1484,7 @@ function Detail({
           {tabs.map((t) => (
             <button
               key={t.id}
-              onClick={() => setTab(t.id)}
+              onClick={() => t.id !== tab && leaveEditor(() => setTab(t.id))}
               className={cx(
                 "flex flex-1 items-center justify-center gap-1.5 py-2.5 text-xs font-medium transition-colors",
                 tab === t.id
@@ -1502,7 +1520,8 @@ function Detail({
                   <Preview
                     bucket={bucket}
                     object={info}
-                    onSaved={() => api.stat(bucket, objectKey).then(setInfo)}
+                    canWrite={canWrite}
+                    onSaved={refresh}
                   />
                   <div className="grid grid-cols-3 gap-2">
                     <Button icon={<Download className="size-4" />} busy={downloaded !== null} disabled={deleting} onClick={() => download(info)}>
@@ -1543,7 +1562,7 @@ function Detail({
               {/* Metadata tab */}
               {tab === "metadata" && (
                 <div className="space-y-5">
-                  <MetadataEditor metadata={info.metadata ?? {}} onCopy={() => {}} />
+                  <MetadataEditor metadata={info.metadata ?? {}} />
                   <ChecksumsPanel checksums={info.checksums ?? {}} />
                   {info.partsCount ? (
                     <div className="space-y-2">
@@ -1610,10 +1629,7 @@ function Detail({
                       <Input mono readOnly value={api.downloadURL(bucket, info.key)} className="text-xs" onFocus={(e) => e.target.select()} />
                       <IconButton
                         label="Copy link"
-                        onClick={() => {
-                          const link = window.location.origin + api.downloadURL(bucket, info.key);
-                          navigator.clipboard.writeText(link).then(() => toast("ok", "Link copied."));
-                        }}
+                        onClick={() => copy(window.location.origin + api.downloadURL(bucket, info.key), { done: "Link copied." })}
                       >
                         <Copy className="size-4" />
                       </IconButton>
@@ -1666,23 +1682,26 @@ function FileDiffModal({
   files: DiffFile[] | null;
   onClose: () => void;
 }) {
-  const [contentA, setContentA] = useState<string | null>(null);
-  const [contentB, setContentB] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [contents, setContents] = useState<TextFile[] | null>(null);
+  const [failure, setFailure] = useState("");
 
   useEffect(() => {
+    setContents(null);
+    setFailure("");
     if (!files || files.length < 2) return;
-    setLoading(true);
-    const text = (f: DiffFile) =>
-      fetch(api.downloadURL(bucket, f.key, false, f.versionId))
-        .then((r) => r.text())
-        .catch(() => "");
-    Promise.all([text(files[0]), text(files[1])])
-      .then(([a, b]) => {
-        setContentA(a);
-        setContentB(b);
-      })
-      .finally(() => setLoading(false));
+    let stale = false;
+    Promise.all(
+      files.slice(0, 2).map((f) =>
+        readObjectText(api.downloadURL(bucket, f.key, true, f.versionId)).catch((e) => {
+          throw new Error(`${f.label ?? baseName(f.key)} could not be read: ${errorText(e)}`);
+        }),
+      ),
+    )
+      .then((c) => !stale && setContents(c))
+      .catch((e) => !stale && setFailure(errorText(e)));
+    return () => {
+      stale = true;
+    };
   }, [bucket, files]);
 
   if (!files || files.length < 2) return null;
@@ -1713,8 +1732,18 @@ function FileDiffModal({
           </div>
         </div>
 
+        {contents?.map(
+          (c, i) =>
+            c.locked && (
+              <p key={i} className="rounded-md border border-line bg-warn-soft px-3 py-2 text-xs text-warn">
+                <span className="font-mono">{files[i].label ?? baseName(files[i].key)}</span>: {c.locked}
+              </p>
+            ),
+        )}
         <div className="h-96 rounded-md border border-line overflow-hidden">
-          {loading ? (
+          {failure ? (
+            <p role="alert" className="p-4 text-sm text-danger">{failure}</p>
+          ) : !contents ? (
             <div className="flex h-full items-center justify-center">
               <Spinner />
             </div>
@@ -1722,8 +1751,8 @@ function FileDiffModal({
             <DiffEditor
               height="100%"
               language={lang}
-              original={contentA ?? ""}
-              modified={contentB ?? ""}
+              original={contents[0].text}
+              modified={contents[1].text}
               theme="vs-dark"
               options={{
                 readOnly: true,
@@ -1774,9 +1803,25 @@ export function ExplorerPage() {
   const [transferConflict, setTransferConflict] = useState<TransferConflict | null>(null);
   useEffect(() => setTransferConflict(null), [transferOpen, transferTargetBucket, transferPrefix, transferMode]);
   const [allBuckets, setAllBuckets] = useState<Bucket[]>([]);
-  const [jobs, setJobs] = useState<UploadJob[]>([]);
+  const [uploads] = useState(() => {
+    const queue = new UploadQueue<globalThis.File>(UPLOADS_AT_ONCE, errorText);
+    // Uploads go on after leaving this page, but not after closing the panel.
+    queue.subscribe(() => runningUploads.set(queue, queue.getSummary().pending > 0 ? "the files still uploading" : undefined));
+    return queue;
+  });
+  // Chosen files whose names are taken, until the user says what to do.
+  const [uploadConflict, setUploadConflict] = useState<(UploadPlan<globalThis.File> & { start: (files: globalThis.File[], replace: boolean) => void }) | null>(null);
+
+  // Text being edited is lost by closing the drawer, showing something else in
+  // it, or leaving the folder or the page: ask first.
+  const [leaving, setLeaving] = useState<{ go: () => void } | null>(null);
+  const leaveEditor = (go: () => void) => (unsavedEdits.list().length > 0 ? setLeaving({ go }) : go());
+  const showDetail = (key: string | null) => key !== detail && leaveEditor(() => setDetail(key));
+  const blocker = useBlocker(
+    ({ currentLocation: from, nextLocation: to }) => unsavedEdits.list().length > 0 && (from.pathname !== to.pathname || from.search !== to.search),
+  );
   const [dragging, setDragging] = useState(false);
-  const [copiedPath, setCopiedPath] = useState(false);
+  const { copied: copiedPath, copy } = useCopy();
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
   const [s3Endpoint, setS3Endpoint] = useState("");
   const [publicBusy, setPublicBusy] = useState(false);
@@ -1785,13 +1830,23 @@ export function ExplorerPage() {
     api.info().then((i) => setS3Endpoint(i.s3Endpoint)).catch(() => {});
   }, []);
 
-  /** Opens or closes anonymous read access to one folder or object. */
-  async function setPublic(key: string, on: boolean) {
-    if (!meta) return;
+  /** Opens or closes anonymous read access to folders and objects, all in one change. */
+  async function setPublic(keys: string[], on: boolean) {
     setPublicBusy(true);
     try {
-      setMeta(await api.setPolicy(bucket, withPublic(meta.policy, key, on)));
-      toast("ok", `${baseName(key) || key} is now ${on ? "public" : "private"}.`);
+      // The policy is replaced whole: start from the stored one, not from what
+      // this page loaded a while ago.
+      const { policy } = await api.bucket(bucket);
+      const saved = await api.setPolicy(bucket, withPublic(policy, keys, on));
+      if (bucketRef.current === bucket) setMeta(saved);
+      const what = (list: string[]) => (list.length === 1 ? baseName(list[0]) || list[0] : `${count(list.length)} items`);
+      const open = on ? [] : stillPublic(saved.policy, keys);
+      const changed = keys.filter((k) => !open.some((o) => o.key === k));
+      if (changed.length > 0) toast("ok", `${what(changed)} ${changed.length === 1 ? "is" : "are"} now ${on ? "public" : "private"}.`);
+      if (open.length > 0) {
+        const from = open[0].reason.kind === "folder" ? open[0].reason.prefix || "the whole bucket" : "the whole bucket";
+        toast("error", `${what(open.map((o) => o.key))} ${open.length === 1 ? "is" : "are"} still public, because ${from} is. Make that private instead.`);
+      }
     } catch (e) {
       toast("error", errorText(e));
     } finally {
@@ -1981,8 +2036,7 @@ export function ExplorerPage() {
   // Keyboard shortcuts: "/" focuses search, "u" opens the file picker.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
-      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!isShortcut(e)) return;
       if (e.key === "/") {
         e.preventDefault();
         searchInput.current?.focus();
@@ -1998,11 +2052,9 @@ export function ExplorerPage() {
   // every few seconds while a long batch runs, rather than once per file.
   const loadRef = useRef(load);
   loadRef.current = load;
-  const uploadsRunning = useRef(0);
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  function uploadFinished(succeeded: boolean) {
-    uploadsRunning.current--;
-    if (uploadsRunning.current === 0) {
+  uploads.onSettled = (succeeded, idle) => {
+    if (idle) {
       clearTimeout(reloadTimer.current);
       reloadTimer.current = undefined;
       loadRef.current();
@@ -2012,24 +2064,22 @@ export function ExplorerPage() {
         loadRef.current();
       }, 2000);
     }
-  }
+  };
   useEffect(() => () => clearTimeout(reloadTimer.current), []);
 
-  function upload(files: FileList | File[]) {
-    for (const file of Array.from(files)) {
-      const job: UploadJob = { id: Math.random(), name: file.name, size: file.size, sent: 0, state: "uploading", abort: new AbortController() };
-      setJobs((j) => [...j, job]);
-      const update = (patch: Partial<UploadJob>) => setJobs((all) => all.map((x) => (x.id === job.id ? { ...x, ...patch } : x)));
-      uploadsRunning.current++;
-      uploadFile(bucket, prefix + file.name, file, (sent) => update({ sent }), job.abort.signal)
-        .then(() => {
-          update({ state: "done", sent: file.size });
-          uploadFinished(true);
-        })
-        .catch((e) => {
-          update({ state: job.abort.signal.aborted ? "cancelled" : "error", error: job.abort.signal.aborted ? undefined : errorText(e) });
-          uploadFinished(false);
-        });
+  // Files whose names are free start at once; if any would replace another,
+  // nothing starts until the user chooses. A name taken after this check makes
+  // that upload fail instead of replacing the file.
+  async function upload(list: FileList) {
+    const files = Array.from(list);
+    const start = (files: globalThis.File[], replace: boolean) =>
+      uploads.add(files, (file, onProgress, signal) => uploadFile(bucket, prefix + file.name, file, onProgress, signal, replace));
+    try {
+      const plan = await planUpload(files, prefix, (keys) => api.existingObjects(bucket, keys));
+      if (plan.taken.length > 0) setUploadConflict({ ...plan, start });
+      else start(plan.fresh, false);
+    } catch (e) {
+      toast("error", `Nothing was uploaded: ${errorText(e)}`);
     }
   }
 
@@ -2044,7 +2094,7 @@ export function ExplorerPage() {
       setDragging(false);
     };
     const onOver = (e: globalThis.DragEvent) => {
-      if (!hasFiles(e) || inTrashRef.current) return;
+      if (!hasFiles(e) || inTrashRef.current || document.querySelector("dialog[open]")) return;
       e.preventDefault();
       setDragging(true);
       clearTimeout(hide);
@@ -2057,7 +2107,7 @@ export function ExplorerPage() {
       if (!hasFiles(e)) return;
       e.preventDefault(); // also keeps the browser from opening the file
       stop();
-      if (inTrashRef.current) return;
+      if (inTrashRef.current || document.querySelector("dialog[open]")) return;
       if (e.dataTransfer?.files.length) uploadRef.current(e.dataTransfer.files);
     };
     window.addEventListener("dragover", onOver);
@@ -2095,16 +2145,7 @@ export function ExplorerPage() {
   const currentPath = prefix ? `${bucket}/${prefix}` : `${bucket}`;
 
   function copyCurrentPath() {
-    navigator.clipboard
-      .writeText(currentPath)
-      .then(() => {
-        setCopiedPath(true);
-        toast("ok", `Path copied: ${currentPath}`);
-        setTimeout(() => setCopiedPath(false), 1500);
-      })
-      .catch(() => {
-        toast("error", "Failed to copy path.");
-      });
+    copy(currentPath, { done: `Path copied: ${currentPath}` });
   }
 
   const goTo = (p: string) => {
@@ -2501,7 +2542,7 @@ export function ExplorerPage() {
                 <div key={o.key} className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-sunken/40">
                   <button
                     type="button"
-                    onClick={() => setDetail(o.key)}
+                    onClick={() => showDetail(o.key)}
                     className="min-w-0 truncate text-left font-mono hover:underline"
                     title="Show versions"
                   >
@@ -2551,7 +2592,7 @@ export function ExplorerPage() {
             </div>
           ) : (
           <div className="flex flex-wrap items-center gap-2">
-            {selected.size === 2 && (
+            {selected.size === 2 && ![...selected].some((k) => k.endsWith("/")) && (
               <Button
                 icon={<GitCompare className="size-4" />}
                 onClick={() => setDiffFiles(Array.from(selected, (key) => ({ key })))}
@@ -2582,11 +2623,7 @@ export function ExplorerPage() {
                 <Button
                   icon={anyPrivate ? <Globe className="size-4" /> : <Lock className="size-4" />}
                   busy={publicBusy}
-                  onClick={async () => {
-                    for (const k of keys) {
-                      await setPublic(k, anyPrivate);
-                    }
-                  }}
+                  onClick={() => setPublic(keys, anyPrivate)}
                 >
                   {anyPrivate ? "Make public" : "Make private"}
                 </Button>
@@ -2674,7 +2711,7 @@ export function ExplorerPage() {
                       <div className="absolute bottom-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity" onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"
-                          onClick={() => setPublic(p, !folderPublic)}
+                          onClick={() => setPublic([p], !folderPublic)}
                           title={folderPublic ? "Make private" : "Make public"}
                           className="flex size-6 items-center justify-center rounded-full bg-surface/90 text-muted shadow hover:text-accent backdrop-blur transition-colors"
                         >
@@ -2703,7 +2740,7 @@ export function ExplorerPage() {
                 return (
                   <div
                     key={o.key}
-                    onClick={() => setDetail(o.key)}
+                    onClick={() => showDetail(o.key)}
                     className={cx(
                       "group relative flex cursor-pointer flex-col overflow-hidden rounded-lg border transition-all hover:shadow-md",
                       isSelected
@@ -2743,7 +2780,7 @@ export function ExplorerPage() {
                     <div className="flex h-28 w-full items-center justify-center overflow-hidden bg-sunken/80">
                       {isImg ? (
                         <img
-                          src={api.downloadURL(bucket, o.key)}
+                          src={api.downloadURL(bucket, o.key, true)}
                           alt={baseName(o.key)}
                           loading="lazy"
                           className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
@@ -2825,7 +2862,7 @@ export function ExplorerPage() {
                         {isAdmin && meta?.policy.mode !== "public" && (
                           <IconButton
                             label={folderPublic ? "Make private" : "Make public"}
-                            onClick={(e) => { e.stopPropagation(); setPublic(p, !folderPublic); }}
+                            onClick={(e) => { e.stopPropagation(); setPublic([p], !folderPublic); }}
                             className="opacity-0 group-hover:opacity-100 transition-opacity size-7"
                           >
                             {folderPublic ? <Lock className="size-3.5 text-muted" /> : <Globe className="size-3.5 text-muted" />}
@@ -2840,7 +2877,7 @@ export function ExplorerPage() {
                 const Icon = kindIcons[kindOf(o.key, o.contentType)];
                 const objPublic = isPublicKey(o.key);
                 return (
-                  <tr key={o.key} className={cx("group cursor-pointer hover:bg-sunken/60", detail === o.key && "bg-accent-soft/60")} onClick={() => setDetail(o.key)}>
+                  <tr key={o.key} className={cx("group cursor-pointer hover:bg-sunken/60", detail === o.key && "bg-accent-soft/60")} onClick={() => showDetail(o.key)}>
                     <td className="py-2.5 pl-4" onClick={(e) => e.stopPropagation()}>
                       <input type="checkbox" name="selected" aria-label={`Select ${o.key}`} checked={selected.has(o.key)} onChange={() => toggle(o.key)} className="size-4 accent-[var(--accent)]" />
                     </td>
@@ -2925,7 +2962,8 @@ export function ExplorerPage() {
         <Detail
           bucket={bucket}
           objectKey={detail}
-          onClose={() => setDetail(null)}
+          onClose={() => showDetail(null)}
+          leaveEditor={leaveEditor}
           onShare={setSharing}
           onDiff={setDiffFiles}
           canWrite={canWrite}
@@ -2935,7 +2973,7 @@ export function ExplorerPage() {
                   reason: publicReason(meta.policy, detail),
                   s3Endpoint,
                   busy: publicBusy,
-                  onChange: (on) => setPublic(detail, on),
+                  onChange: (on) => setPublic([detail], on),
                 }
               : undefined
           }
@@ -2952,7 +2990,87 @@ export function ExplorerPage() {
       )}
       <ShareModal bucket={bucket} object={sharing} onClose={() => setSharing(null)} onLinks={updateShares} />
       <FileDiffModal bucket={bucket} files={diffFiles} onClose={() => setDiffFiles(null)} />
-      <UploadPanel jobs={jobs} onClear={() => setJobs([])} />
+      <UploadPanel queue={uploads} />
+
+      <Modal
+        open={leaving !== null || blocker.state === "blocked"}
+        onClose={() => {
+          setLeaving(null);
+          blocker.reset?.();
+        }}
+        title="Discard your changes?"
+        footer={
+          <>
+            <Button
+              onClick={() => {
+                setLeaving(null);
+                blocker.reset?.();
+              }}
+            >
+              Keep editing
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setLeaving(null);
+                if (leaving) leaving.go();
+                else setDetail(null);
+                blocker.proceed?.();
+              }}
+            >
+              Discard changes
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm">You would lose {unsavedEdits.list().join(" and ")}. They are not saved yet.</p>
+      </Modal>
+
+      <Modal
+        open={!!uploadConflict}
+        onClose={() => setUploadConflict(null)}
+        title="Replace files?"
+        footer={
+          uploadConflict && (
+            <>
+              <Button onClick={() => setUploadConflict(null)}>Cancel</Button>
+              {uploadConflict.fresh.length > 0 && (
+                <Button
+                  onClick={() => {
+                    uploadConflict.start(uploadConflict.fresh, false);
+                    setUploadConflict(null);
+                  }}
+                >
+                  Upload only the {count(uploadConflict.fresh.length)} new
+                </Button>
+              )}
+              <Button
+                variant="danger"
+                icon={<Upload className="size-4" />}
+                onClick={() => {
+                  uploadConflict.start(uploadConflict.fresh, false);
+                  uploadConflict.start(uploadConflict.taken, true);
+                  setUploadConflict(null);
+                }}
+              >
+                Upload and Replace
+              </Button>
+            </>
+          )
+        }
+      >
+        <div className="space-y-3">
+          <p className="text-sm">Nothing was uploaded yet.</p>
+          {uploadConflict && (
+            <ConflictAlert
+              conflict={{ conflicts: uploadConflict.taken.slice(0, 20).map((f) => f.name), more: uploadConflict.taken.length > 20 }}
+              total={uploadConflict.taken.length}
+              where="in this folder"
+              bucket="this bucket"
+            />
+          )}
+        </div>
+      </Modal>
 
       <Modal
         open={folderOpen}

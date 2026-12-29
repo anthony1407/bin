@@ -3,7 +3,7 @@ import { useSearchParams, Link } from "react-router";
 import { Check, Copy, Terminal, KeyRound } from "lucide-react";
 import Editor from "../components/CodeEditor";
 import { api, type AccessKey, type Bucket, type Info } from "../api";
-import { PageHeader, Card, Button, Input, Spinner, useToast } from "../components/ui";
+import { PageHeader, Card, Button, Input, Spinner, useCopy } from "../components/ui";
 import { Select } from "../components/Select";
 
 type SDKLang = "javascript" | "python" | "go" | "java" | "dotnet" | "php" | "ruby" | "curl" | "cli";
@@ -36,9 +36,8 @@ export function ConnectSDKPage() {
   const [secretKey, setSecretKey] = useState("YOUR_SECRET_KEY");
   const [lang, setLang] = useState<SDKLang>("javascript");
   const [operation, setOperation] = useState<SDKOp>("all");
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   const [loading, setLoading] = useState(true);
-  const toast = useToast();
 
   useEffect(() => {
     Promise.all([
@@ -615,11 +614,7 @@ aws --endpoint-url ${endpoint} s3 sync ./my-folder s3://${bucketName}/backup/
   }, [lang, operation, endpoint, region, bucketName, objectKey, accessKeyId, secretKey]);
 
   function copyCode() {
-    navigator.clipboard.writeText(codeSnippet).then(() => {
-      setCopied(true);
-      toast("ok", "Code snippet copied to clipboard!");
-      setTimeout(() => setCopied(false), 2000);
-    });
+    copy(codeSnippet, { done: "Code snippet copied to clipboard!" });
   }
 
   if (loading) {

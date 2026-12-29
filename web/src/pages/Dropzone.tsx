@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router";
 import { api, dropzoneUpload, type Bucket, type Dropzone, type DropzoneUpload, type PublicDropzone } from "../api";
-import { PageHeader, Card, Button, Input, Modal, Spinner, cx, errorText, useToast } from "../components/ui";
+import { PageHeader, Card, Button, Input, Modal, Spinner, cx, errorText, useCopy, useToast } from "../components/ui";
 import { Select } from "../components/Select";
 import { bytes, dateTime } from "../lib/format";
 import { describeUserAgent } from "../lib/useragent";
@@ -406,7 +406,7 @@ export function DropzonePage() {
   const [maxSizeMB, setMaxSizeMB] = useState("100");
   const [maxFiles, setMaxFiles] = useState("100");
   const [note, setNote] = useState("");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copied: copiedId, copy } = useCopy();
   const [deleteTarget, setDeleteTarget] = useState<Dropzone | null>(null);
   const [openUploads, setOpenUploads] = useState<Set<string>>(new Set());
   const toast = useToast();
@@ -490,14 +490,7 @@ export function DropzonePage() {
 
   function copyLink(link: Dropzone) {
     if (!link.url) return;
-    navigator.clipboard.writeText(link.url).then(
-      () => {
-        setCopiedId(link.id);
-        toast("ok", "Upload link copied to clipboard.");
-        setTimeout(() => setCopiedId(null), 2000);
-      },
-      () => toast("error", "Could not copy the link."),
-    );
+    copy(link.url, { id: link.id, done: "Upload link copied to clipboard." });
   }
 
   return (

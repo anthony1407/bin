@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"bin/internal/logging"
 )
@@ -23,6 +24,7 @@ func TestServerLogPage(t *testing.T) {
 	var page struct {
 		Entries []logging.Entry
 		Latest  int64
+		Started time.Time
 	}
 	e.call("GET", "/api/v1/logs", nil, &page)
 	found := false
@@ -31,7 +33,7 @@ func TestServerLogPage(t *testing.T) {
 			found = true
 		}
 	}
-	if !found || page.Latest == 0 {
+	if !found || page.Latest == 0 || page.Started.IsZero() {
 		t.Fatalf("log page: %+v", page)
 	}
 

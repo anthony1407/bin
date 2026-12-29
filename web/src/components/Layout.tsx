@@ -33,7 +33,8 @@ import {
 } from "lucide-react";
 import { useAuth, useIsAdmin } from "../auth";
 import { api, type Bucket } from "../api";
-import { BinMark, IconButton, cx } from "./ui";
+import { runningUploads, unsavedEdits } from "../lib/unsaved";
+import { BinMark, Button, IconButton, Modal, cx, errorText, useToast } from "./ui";
 
 export function useTheme() {
   const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
@@ -588,6 +589,50 @@ function SidebarContent({
 function Footer({ collapsed }: { collapsed: boolean }) {
   const { session, signOut } = useAuth();
   const { dark, toggle } = useTheme();
+  const toast = useToast();
+  const [losing, setLosing] = useState<string[]>([]); // what signing out would lose, once asked
+  const [leaving, setLeaving] = useState(false);
+
+  async function leave() {
+    setLeaving(true);
+    try {
+      await signOut();
+    } catch (e) {
+      toast("error", `You are still signed in: ${errorText(e)}`);
+    } finally {
+      setLeaving(false);
+      setLosing([]);
+    }
+  }
+  function askToLeave() {
+    const lost = [...unsavedEdits.list(), ...runningUploads.list()];
+    if (lost.length > 0) setLosing(lost);
+    else leave();
+  }
+  const signOutButton = (
+    <IconButton label="Sign out" onClick={askToLeave} disabled={leaving}>
+      <LogOut className="size-4" />
+    </IconButton>
+  );
+  const question = (
+    <Modal
+      open={losing.length > 0}
+      onClose={() => !leaving && setLosing([])}
+      title="Sign out?"
+      footer={
+        <>
+          <Button disabled={leaving} onClick={() => setLosing([])}>
+            Stay
+          </Button>
+          <Button variant="danger" busy={leaving} onClick={leave}>
+            Sign out
+          </Button>
+        </>
+      }
+    >
+      <p className="text-sm">You would lose {losing.join(" and ")}.</p>
+    </Modal>
+  );
 
   if (collapsed) {
     return (
@@ -595,9 +640,8 @@ function Footer({ collapsed }: { collapsed: boolean }) {
         <IconButton label={dark ? "Light theme" : "Dark theme"} onClick={toggle}>
           {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
         </IconButton>
-        <IconButton label="Sign out" onClick={signOut}>
-          <LogOut className="size-4" />
-        </IconButton>
+        {signOutButton}
+        {question}
       </div>
     );
   }
@@ -612,9 +656,8 @@ function Footer({ collapsed }: { collapsed: boolean }) {
         <IconButton label={dark ? "Light theme" : "Dark theme"} onClick={toggle}>
           {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
         </IconButton>
-        <IconButton label="Sign out" onClick={signOut}>
-          <LogOut className="size-4" />
-        </IconButton>
+        {signOutButton}
+        {question}
       </div>
     </div>
   );

@@ -323,6 +323,7 @@ go run ./cmd/bin server ./data --address :9100 --console-address :9101
 ### Tests
 
 ```sh
+make test-web     # unit tests of the panel (needs Node 24)
 make test         # Go unit and end-to-end tests (no Docker needed)
 make vet          # go vet and gofmt
 make integration  # aws-cli, rclone and curl against the image (needs Docker and openssl)

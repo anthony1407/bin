@@ -15,7 +15,8 @@ type groupJSON struct {
 	Description string    `json:"description"`
 	Enabled     bool      `json:"enabled"`
 	CreatedAt   time.Time `json:"createdAt"`
-	Buckets     []string  `json:"buckets"`
+	AllBuckets  bool      `json:"allBuckets"`
+	Buckets     []string  `json:"buckets"` // without AllBuckets; none: no access
 	ReadOnly    bool      `json:"readOnly"`
 	Members     []string  `json:"members"`
 }
@@ -24,7 +25,7 @@ func toGroupJSON(g storage.Group) groupJSON {
 	scope, _ := auth.ParseScope(g.Scope)
 	out := groupJSON{
 		Name: g.Name, Description: g.Description, Enabled: g.Enabled, CreatedAt: g.Created,
-		Buckets: scope.Buckets, ReadOnly: scope.ReadOnly, Members: g.Members,
+		AllBuckets: scope.All, Buckets: scope.Buckets, ReadOnly: scope.ReadOnly, Members: g.Members,
 	}
 	if out.Buckets == nil {
 		out.Buckets = []string{}
@@ -54,6 +55,7 @@ func (h *Handler) createGroup(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name        string   `json:"name"`
 		Description string   `json:"description"`
+		AllBuckets  *bool    `json:"allBuckets"`
 		Buckets     []string `json:"buckets"`
 		ReadOnly    bool     `json:"readOnly"`
 		Members     []string `json:"members"`
@@ -70,9 +72,14 @@ func (h *Handler) createGroup(w http.ResponseWriter, r *http.Request) {
 	if !h.validateBuckets(w, r, in.Buckets) {
 		return
 	}
+	scope, ok := ownBuckets(w, in.Buckets, in.AllBuckets, false)
+	if !ok {
+		return
+	}
+	scope.ReadOnly = in.ReadOnly
 	g := storage.Group{
 		Name: in.Name, Description: in.Description, Enabled: true,
-		Scope:   auth.Scope{All: len(in.Buckets) == 0, Buckets: in.Buckets, ReadOnly: in.ReadOnly}.String(),
+		Scope:   scope.String(),
 		Members: in.Members,
 	}
 	if err := h.opts.Store.CreateGroup(r.Context(), g); err != nil {
@@ -94,6 +101,7 @@ func (h *Handler) updateGroup(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Description *string   `json:"description"`
 		Enabled     *bool     `json:"enabled"`
+		AllBuckets  *bool     `json:"allBuckets"`
 		Buckets     *[]string `json:"buckets"`
 		ReadOnly    *bool     `json:"readOnly"`
 		Members     *[]string `json:"members"`
@@ -106,6 +114,18 @@ func (h *Handler) updateGroup(w http.ResponseWriter, r *http.Request) {
 	if in.Buckets != nil && !h.validateBuckets(w, r, *in.Buckets) {
 		return
 	}
+	var chosen *auth.Scope // the new buckets, if the request changes them
+	if in.Buckets != nil || in.AllBuckets != nil {
+		buckets := []string{}
+		if in.Buckets != nil {
+			buckets = *in.Buckets
+		}
+		s, ok := ownBuckets(w, buckets, in.AllBuckets, false)
+		if !ok {
+			return
+		}
+		chosen = &s
+	}
 	g, err := h.opts.Store.UpdateGroup(r.Context(), name, func(g *storage.Group) error {
 		scope, _ := auth.ParseScope(g.Scope)
 		if in.Description != nil {
@@ -114,8 +134,8 @@ func (h *Handler) updateGroup(w http.ResponseWriter, r *http.Request) {
 		if in.Enabled != nil {
 			g.Enabled = *in.Enabled
 		}
-		if in.Buckets != nil {
-			scope.All, scope.Buckets = len(*in.Buckets) == 0, *in.Buckets
+		if chosen != nil {
+			scope.All, scope.Buckets = chosen.All, chosen.Buckets
 		}
 		if in.ReadOnly != nil {
 			scope.ReadOnly = *in.ReadOnly

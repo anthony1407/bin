@@ -194,7 +194,10 @@ func (h *Handler) sessionJSON(ctx context.Context, s storage.Session) sessionRes
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		h.opts.Store.DeleteSession(r.Context(), hashToken(c.Value))
+		if err := h.opts.Store.DeleteSession(r.Context(), hashToken(c.Value)); err != nil {
+			h.storageError(w, r, err) // the session still works: do not say otherwise
+			return
+		}
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true,
 		Secure: isHTTPS(r), SameSite: http.SameSiteStrictMode})

@@ -268,9 +268,32 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", "Files over 5 GiB must use the multipart upload endpoints.")
 		return
 	}
-	info, err := h.opts.Store.PutObject(r.Context(), r.PathValue("bucket"), key, r.Body, r.ContentLength,
-		storage.PutOptions{ContentType: contentType(r, key)})
+	opts := storage.PutOptions{ContentType: contentType(r, key),
+		IfMatch: r.Header.Get("If-Match"), IfNoneMatch: r.Header.Get("If-None-Match")}
+	if r.URL.Query().Get("edit") == "1" {
+		// Only the contents change, and only if they are still the ones edited.
+		if opts.IfMatch == "" {
+			writeError(w, http.StatusBadRequest, "etag_required", "Send the ETag of the object you edited in If-Match.")
+			return
+		}
+		current, err := h.opts.Store.StatObject(r.Context(), r.PathValue("bucket"), key)
+		if err != nil {
+			h.storageError(w, r, err)
+			return
+		}
+		opts.ContentType, opts.Headers, opts.UserMeta = current.ContentType, current.Headers, current.UserMeta
+	}
+	info, err := h.opts.Store.PutObject(r.Context(), r.PathValue("bucket"), key, r.Body, r.ContentLength, opts)
 	setAuditSize(r, info.Size)
+	if errors.Is(err, storage.ErrPrecondition) && opts.IfNoneMatch != "" {
+		writeObjectExists(w)
+		return
+	}
+	if errors.Is(err, storage.ErrPrecondition) {
+		writeError(w, http.StatusPreconditionFailed, "object_changed",
+			"The file was changed by someone else since you opened it. Copy your text, open the file again and repeat your changes.")
+		return
+	}
 	if err != nil {
 		if errors.Is(err, io.ErrUnexpectedEOF) {
 			err = storage.ErrIncompleteBody
@@ -280,6 +303,38 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	}
 	server.Annotate(r.Context(), slog.String("key", key))
 	writeJSON(w, http.StatusCreated, toObjectJSON(info))
+}
+
+func writeObjectExists(w http.ResponseWriter) {
+	writeError(w, http.StatusPreconditionFailed, "object_exists",
+		"A file with this name already exists. It was not replaced.")
+}
+
+// maxExistingKeys bounds how many names one existingObjects request checks.
+const maxExistingKeys = 1000
+
+// existingObjects tells which of the given keys already hold an object, for
+// the panel to ask before an upload replaces them.
+func (h *Handler) existingObjects(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Keys []string `json:"keys"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if len(in.Keys) > maxExistingKeys {
+		writeError(w, http.StatusBadRequest, "too_many_keys", "Ask for at most 1000 files at a time.")
+		return
+	}
+	found, err := h.opts.Store.ExistingKeys(r.Context(), r.PathValue("bucket"), in.Keys, len(in.Keys))
+	if err != nil {
+		h.storageError(w, r, err)
+		return
+	}
+	if found == nil {
+		found = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"existing": found})
 }
 
 // createFolder stores the empty "prefix/" object S3 tools use as a folder.
@@ -630,11 +685,15 @@ func (h *Handler) completeUpload(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	opts := storage.CompleteOptions{ObjectSize: -1}
+	opts := storage.CompleteOptions{ObjectSize: -1, IfNoneMatch: r.Header.Get("If-None-Match")}
 	for _, p := range in.Parts {
 		opts.Parts = append(opts.Parts, storage.CompletePart{Number: p.Number, ETag: p.ETag})
 	}
 	info, err := h.opts.Store.CompleteUpload(r.Context(), r.PathValue("bucket"), r.URL.Query().Get("key"), r.PathValue("id"), opts)
+	if errors.Is(err, storage.ErrPrecondition) {
+		writeObjectExists(w)
+		return
+	}
 	if err != nil {
 		h.storageError(w, r, err)
 		return

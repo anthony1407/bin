@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Check, Copy, Download, Pause, Play, Search, Trash2 } from "lucide-react";
 import { api, type LogEntry } from "../api";
-import { Button, IconButton, Input, cx, errorText, useToast } from "../components/ui";
+import { LogFeed, type LogLine } from "../lib/logFeed";
+import { Button, IconButton, Input, cx, errorText, useCopy } from "../components/ui";
 
 const LEVELS = ["ALL", "DEBUG", "INFO", "WARN", "ERROR"] as const;
 const POLL_MS = 2000;
@@ -18,16 +19,15 @@ function lineText(l: LogEntry): string {
  * logs next, polled every couple of seconds while the page is visible.
  */
 export function LogsPage() {
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logs, setLogs] = useState<LogLine[]>([]);
   const [search, setSearch] = useState("");
   const [filterLevel, setFilterLevel] = useState<(typeof LEVELS)[number]>("ALL");
   const [streaming, setStreaming] = useState(true);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   const [error, setError] = useState("");
   const [follow, setFollow] = useState(true);
-  const latest = useRef(0);
+  const [feed] = useState(() => new LogFeed(api.logs));
   const terminalRef = useRef<HTMLDivElement>(null);
-  const toast = useToast();
 
   useEffect(() => {
     if (!streaming) return;
@@ -35,13 +35,10 @@ export function LogsPage() {
     const poll = async () => {
       if (document.visibilityState !== "visible") return;
       try {
-        const page = await api.logs(latest.current);
-        if (stop) return;
-        setError("");
-        if (page.entries.length) {
-          setLogs((prev) => [...prev, ...page.entries].slice(-MAX_LINES));
-        }
-        latest.current = Math.max(latest.current, page.latest);
+        const lines = await feed.poll();
+        // Also after pausing: the feed will not bring these lines again.
+        if (lines.length) setLogs((prev) => [...prev, ...lines].slice(-MAX_LINES));
+        if (!stop) setError("");
       } catch (e) {
         if (!stop) setError(errorText(e));
       }
@@ -52,7 +49,7 @@ export function LogsPage() {
       stop = true;
       clearInterval(t);
     };
-  }, [streaming]);
+  }, [streaming, feed]);
 
   // Keep the newest line in view, unless the reader scrolled up.
   useEffect(() => {
@@ -65,11 +62,7 @@ export function LogsPage() {
   );
 
   function copyLogs() {
-    navigator.clipboard.writeText(filteredLogs.map(lineText).join("\n")).then(() => {
-      setCopied(true);
-      toast("ok", `${filteredLogs.length} lines copied.`);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    copy(filteredLogs.map(lineText).join("\n"), { done: `${filteredLogs.length} lines copied.` });
   }
 
   function downloadLogs() {
@@ -153,7 +146,11 @@ export function LogsPage() {
         ) : (
           <div className="space-y-0.5">
             {filteredLogs.map((l) => (
-              <div key={l.seq} className="flex items-start gap-2 rounded px-1 py-0.5 hover:bg-white/5">
+              <div
+                key={l.id}
+                title={l.restarted ? "The server restarted here" : undefined}
+                className={cx("flex items-start gap-2 rounded px-1 py-0.5 hover:bg-white/5", l.restarted && "mt-1 border-t border-amber-500/60 pt-1.5")}
+              >
                 <span className="shrink-0 text-slate-500" title={l.time}>
                   {l.time.slice(11, 19)}
                 </span>

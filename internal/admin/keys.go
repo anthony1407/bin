@@ -111,7 +111,7 @@ func (h *Handler) validateBuckets(w http.ResponseWriter, r *http.Request, bucket
 	return true
 }
 
-// ownBuckets reads a key's own buckets from a request. Without allBuckets, an
+// ownBuckets reads the buckets of a key or a group from a request. Without allBuckets, an
 // empty list means every bucket, except for a key in groups: that one gets
 // none, as its access comes from them and must end with them.
 func ownBuckets(w http.ResponseWriter, buckets []string, all *bool, inGroups bool) (auth.Scope, bool) {
@@ -141,6 +141,7 @@ func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 		Buckets    []string   `json:"buckets"`
 		ReadOnly   bool       `json:"readOnly"`
 		Groups     []string   `json:"groups"`
+		Enabled    *bool      `json:"enabled"` // default true
 		// Optional: lets the user sign in to the console right away.
 		Password         string `json:"password"`
 		CanCreateBuckets bool   `json:"canCreateBuckets"`
@@ -177,7 +178,7 @@ func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 		AccessKey: ak,
 		SecretEnc: h.opts.Keys.Box.Encrypt(sk),
 		Name:      in.Name,
-		Enabled:   true,
+		Enabled:   in.Enabled == nil || *in.Enabled,
 		Scope:     scope.String(),
 
 		PasswordHash:     passwordHash,

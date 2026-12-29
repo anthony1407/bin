@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { CircleAlert, CircleCheck, Eye, EyeOff, X } from "lucide-react";
+import { copyText } from "../lib/clipboard";
 
 export function cx(...parts: (string | false | null | undefined)[]) {
   return parts.filter(Boolean).join(" ");
@@ -287,6 +288,7 @@ export function Modal({
   footer,
   wide,
   size = wide ? "lg" : "md",
+  keepOpen,
 }: {
   open: boolean;
   onClose: () => void;
@@ -296,6 +298,8 @@ export function Modal({
   /** Shorthand for size="lg". */
   wide?: boolean;
   size?: "md" | "lg" | "xl";
+  /** Shows something that cannot be seen again: Esc and a click outside, easy to do by mistake, do not close it. */
+  keepOpen?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const openRef = useRef(open);
@@ -313,17 +317,17 @@ export function Modal({
       // operation in progress can stay open.
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!keepOpen) onClose();
       }}
       onClose={() => {
-        onClose();
+        if (!keepOpen) onClose();
         // Browsers may close it anyway (a repeated Esc); reopen if the owner
         // still wants it open, so the state and the screen agree.
         setTimeout(() => {
           if (openRef.current && ref.current && !ref.current.open) ref.current.showModal();
         });
       }}
-      onClick={(e) => e.target === ref.current && onClose()}
+      onClick={(e) => e.target === ref.current && !keepOpen && onClose()}
       className={cx(
         "m-auto w-[calc(100%-2rem)] rounded-card border border-line bg-surface p-0 text-ink shadow-xl backdrop:bg-black/40",
         { md: "max-w-md", lg: "max-w-2xl", xl: "max-w-5xl" }[size],
@@ -401,6 +405,31 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
 export function useToast() {
   return useContext(ToastContext);
+}
+
+/**
+ * Copies text and says whether it worked. `copied` is, for a moment, the `id`
+ * of what was copied, to mark its button.
+ */
+export function useCopy() {
+  const toast = useToast();
+  const [copied, setCopied] = useState("");
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = useCallback(
+    async (text: string, { id = "copied", done }: { id?: string; done?: string } = {}) => {
+      if (!(await copyText(text))) {
+        toast("error", "The browser did not allow copying. Select the text and copy it yourself.");
+        return;
+      }
+      if (done) toast("ok", done);
+      setCopied(id);
+      clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopied(""), 1500);
+    },
+    [toast],
+  );
+  return { copied, copy };
 }
 
 /** Message for an unknown error value. */

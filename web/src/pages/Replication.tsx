@@ -23,7 +23,7 @@ import {
   type ImportSource,
   type RemoteBucket,
 } from "../api";
-import { PageHeader, Button, Card, Input, Modal, PasswordInput, Spinner, cx, errorText, useToast } from "../components/ui";
+import { PageHeader, Button, Card, Input, Modal, PasswordInput, Spinner, cx, errorText, useCopy, useToast } from "../components/ui";
 import { ReplicationRules } from "./ReplicationRules";
 import { SavedExports } from "./Export";
 import { TransferHistory } from "./TransferHistory";
@@ -297,9 +297,10 @@ export function ReplicationPage() {
   }
 
   function closeImportModal() {
+    // The answer to an import may bring secret keys: closed now, they would be lost.
+    if (importLoading && importStep === 2) return;
     setImportModal(false);
   }
-
 
   function ImportFooter() {
     if (importStep === 1) {
@@ -312,7 +313,7 @@ export function ReplicationPage() {
     if (importStep === 2) {
       return (
         <>
-          <Button variant="ghost" onClick={() => { setImportStep(1); setImportErrors({}); setImportError(""); }}>
+          <Button variant="ghost" disabled={importLoading} onClick={() => { setImportStep(1); setImportErrors({}); setImportError(""); }}>
             Back
           </Button>
           {editing && (
@@ -453,6 +454,7 @@ export function ReplicationPage() {
       <Modal
         open={importModal}
         onClose={closeImportModal}
+        keepOpen={importStep === 3 && !!iamResult?.keys.length}
         title={editing ? `Edit “${editing.name}”` : "Import Buckets from Remote S3"}
         wide
         footer={<ImportFooter />}
@@ -773,13 +775,7 @@ const kindLabels = { policy: "Policy", group: "Group", user: "User", accessKey: 
 // IAMReport shows what the import made of the remote's identities. The new
 // secret keys exist only here, so they can be copied or saved as CSV.
 function IAMReport({ result }: { result: ImportIAMResult }) {
-  const [copied, setCopied] = useState("");
-  const copy = (text: string, id: string) => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(id);
-      setTimeout(() => setCopied(""), 1500);
-    });
-  };
+  const { copied, copy } = useCopy();
   const downloadCSV = () => {
     const quote = (s: string) => `"${s.replaceAll('"', '""')}"`;
     const rows = [
@@ -832,7 +828,7 @@ function IAMReport({ result }: { result: ImportIAMResult }) {
                     <td className="px-3 py-2">
                       <button
                         type="button"
-                        onClick={() => copy(k.secretKey, k.accessKey)}
+                        onClick={() => copy(k.secretKey, { id: k.accessKey })}
                         className="flex items-center gap-1.5 font-mono text-ink hover:text-accent"
                         title="Copy secret key"
                       >

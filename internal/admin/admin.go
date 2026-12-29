@@ -146,6 +146,7 @@ func NewHandler(opts Options) http.Handler {
 	user("GET /api/v1/buckets/{bucket}/object", needRead, h.statObject)
 	user("GET /api/v1/buckets/{bucket}/download", needRead, h.download)
 	user("PUT /api/v1/buckets/{bucket}/upload", needWrite, h.upload)
+	user("POST /api/v1/buckets/{bucket}/objects/existing", needWrite, h.existingObjects)
 	user("POST /api/v1/buckets/{bucket}/folders", needWrite, h.createFolder)
 	user("POST /api/v1/buckets/{bucket}/folders/usage", needRead, h.folderUsage)
 	user("POST /api/v1/buckets/{bucket}/share", needRead, h.share)

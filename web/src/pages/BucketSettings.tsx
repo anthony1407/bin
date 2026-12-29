@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, Clock, Code2, Globe, Info, Lock, Plus, Save, Shield, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { api, type Access, type Bucket, type CORSRule, type Policy, type Rule } from "../api";
 import { bytes, count, dateTime } from "../lib/format";
-import { Badge, Button, Card, ComingSoon, Field, IconButton, Input, Modal, Spinner, cx, errorText, useToast } from "../components/ui";
+import { Badge, Button, Card, ComingSoon, Field, IconButton, Input, Modal, Spinner, cx, errorText, useCopy, useToast } from "../components/ui";
 import { Select } from "../components/Select";
 import { accessLabel } from "./Buckets";
 
@@ -738,7 +738,7 @@ let lifecycleId = 0;
 function LifecycleEditor({ bucket }: { bucket: Bucket }) {
   const [rules, setRules] = useState<LifecycleRule[]>([]);
   const [showSnippet, setShowSnippet] = useState(false);
-  const toast = useToast();
+  const { copy } = useCopy();
 
   function addRule() {
     setRules((rs) => [...rs, {
@@ -778,7 +778,7 @@ function LifecycleEditor({ bucket }: { bucket: Bucket }) {
   }
 
   function copyXML() {
-    navigator.clipboard.writeText(generateXML()).then(() => toast("ok", "Lifecycle XML copied."));
+    copy(generateXML(), { done: "Lifecycle XML copied." });
   }
 
   return (

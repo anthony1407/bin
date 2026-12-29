@@ -395,6 +395,18 @@ var migrations = []string{
 	CREATE TRIGGER uploads_pending_delete BEFORE DELETE ON uploads BEGIN
 		DELETE FROM upload_parts WHERE upload_id = OLD.id;
 	END;`,
+
+	// 23: deleting a bucket now takes its name out of the scopes. The names
+	// left by earlier deletions go too: they would give access to a bucket
+	// created later with the same name, and kept the key from being saved.
+	`UPDATE groups SET scope = json_set(scope, '$.buckets', json((SELECT json_group_array(value)
+			FROM json_each(scope, '$.buckets') WHERE value IN (SELECT name FROM buckets))))
+		WHERE CASE WHEN json_valid(scope) THEN EXISTS (SELECT 1 FROM json_each(scope, '$.buckets')
+			WHERE value NOT IN (SELECT name FROM buckets)) END;
+	UPDATE access_keys SET scope = json_set(scope, '$.buckets', json((SELECT json_group_array(value)
+			FROM json_each(scope, '$.buckets') WHERE value IN (SELECT name FROM buckets))))
+		WHERE CASE WHEN json_valid(scope) THEN EXISTS (SELECT 1 FROM json_each(scope, '$.buckets')
+			WHERE value NOT IN (SELECT name FROM buckets)) END;`,
 }
 
 // migrate brings the schema to the latest version, tracked in user_version.

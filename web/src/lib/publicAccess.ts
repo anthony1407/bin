@@ -26,8 +26,17 @@ export function publicReason(policy: Policy, key: string): PublicReason {
   return parent ? { kind: "folder", prefix: parent.prefix } : { kind: "private" };
 }
 
-/** The policy with read access for key added or removed. */
-export function withPublic(policy: Policy, key: string, on: boolean): Policy {
+/** The policy with read access for each of the keys added or removed. */
+export function withPublic(policy: Policy, keys: string[], on: boolean): Policy {
+  return keys.reduce((p, key) => withOnePublic(p, key, on), policy);
+}
+
+/** The keys anonymous users can still read, and why: closing a key does not close the folder it is in. */
+export function stillPublic(policy: Policy, keys: string[]): { key: string; reason: PublicReason }[] {
+  return keys.map((key) => ({ key, reason: publicReason(policy, key) })).filter((k) => k.reason.kind !== "private");
+}
+
+function withOnePublic(policy: Policy, key: string, on: boolean): Policy {
   const rules = policy.mode === "custom" ? [...(policy.rules ?? [])] : [];
   const i = rules.findIndex((r) => ownRule(r, key));
   if (on) {

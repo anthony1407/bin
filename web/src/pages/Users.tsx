@@ -21,7 +21,7 @@ import { SessionsList } from "./Account";
 import { UserActivityModal } from "./UserActivity";
 import { PasswordRules } from "../components/PasswordRules";
 import { passwordProblem } from "../lib/password";
-import { Button, Field, IconButton, Input, Modal, PasswordInput, Spinner, cx, errorText, useToast } from "../components/ui";
+import { Button, Field, IconButton, Input, Modal, PasswordInput, Spinner, cx, errorText, useCopy, useToast } from "../components/ui";
 
 function downloadFile(filename: string, content: string) {
   const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -35,43 +35,14 @@ function downloadFile(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
-function copyToClipboard(text: string): Promise<boolean> {
-  if (navigator?.clipboard?.writeText && window.isSecureContext) {
-    return navigator.clipboard.writeText(text).then(
-      () => true,
-      () => fallbackCopy(text),
-    );
-  }
-  return Promise.resolve(fallbackCopy(text));
-}
-
-function fallbackCopy(text: string): boolean {
-  try {
-    const el = document.createElement("textarea");
-    el.value = text;
-    el.style.position = "fixed";
-    el.style.opacity = "0";
-    document.body.appendChild(el);
-    el.select();
-    const successful = document.execCommand("copy");
-    document.body.removeChild(el);
-    return successful;
-  } catch {
-    return false;
-  }
-}
-
 function CopyButton({ text, label = "Copy to clipboard" }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   return (
     <IconButton
       label={copied ? "Copied!" : label}
       onClick={(e) => {
         e.stopPropagation();
-        copyToClipboard(text).then(() => {
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
-        });
+        copy(text);
       }}
       className="text-muted hover:text-ink transition-colors"
     >
@@ -219,6 +190,7 @@ export function UsersPage() {
   const [saving, setSaving] = useState(false);
   const [createdUser, setCreatedUser] = useState<AccessKey | null>(null);
   const toast = useToast();
+  const { copy } = useCopy();
 
   const load = () => {
     setLoading(true);
@@ -817,6 +789,7 @@ export function UsersPage() {
         <Modal
           open={!!createdUser}
           onClose={() => setCreatedUser(null)}
+          keepOpen
           title="User Created Successfully"
           wide={true}
           footer={
@@ -827,7 +800,7 @@ export function UsersPage() {
                   icon={<Copy className="size-4" />}
                   onClick={() => {
                     const creds = `Access Key (Username): ${createdUser.accessKey}\nSecret Key (Password): ${createdUser.secretKey ?? ""}`;
-                    copyToClipboard(creds).then(() => toast("ok", "Credentials copied to clipboard."));
+                    copy(creds, { done: "Credentials copied to clipboard." });
                   }}
                 >
                   Copy Credentials

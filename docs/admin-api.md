@@ -143,7 +143,8 @@ Object keys travel in the `key` query parameter (URL-encoded).
 | `GET /api/v1/buckets/{bucket}/versions?key=` | | `{"versions": [{"versionId","isLatest","deleteMarker","size","etag","lastModified"}], "truncated"}`, newest first, at most 1000 |
 | `DELETE /api/v1/buckets/{bucket}/versions?key=&versionId=` | | `{"versionId","deleteMarker"}`; removes that version for good. Removing the marker that hides an object brings it back |
 | `POST /api/v1/buckets/{bucket}/versions/restore` | `{"key", "versionId"}` | object: the version copied over the key as a new version |
-| `PUT /api/v1/buckets/{bucket}/upload?key=` | raw body, `Content-Length` required, up to 5 GiB | `201` object |
+| `PUT /api/v1/buckets/{bucket}/upload?key=` | raw body, `Content-Length` required, up to 5 GiB; optional `If-Match` with the ETag the object must still have, or `If-None-Match: *` to store it only if the name is free. `edit=1` replaces only the contents, keeping the type, headers and metadata, and requires `If-Match` | `201` object; `412 object_changed` if the ETag is another, `412 object_exists` if the name is taken |
+| `POST /api/v1/buckets/{bucket}/objects/existing` | `{"keys": [...]}`, at most 1000 | `{"existing": [...]}`: the keys that already hold an object, to ask before replacing them |
 | `POST /api/v1/buckets/{bucket}/folders` | `{"prefix"}` | `201`; creates the empty `prefix/` object |
 | `DELETE /api/v1/buckets/{bucket}/objects` | `{"keys": [...], "prefixes": [...]}` | `{"deleted": n}`; in a versioned bucket each delete adds a delete marker and keeps the versions |
 | `POST /api/v1/buckets/{bucket}/copy` | `{"keys": [...], "prefixes": [...], "targetBucket"?, "targetPrefix"?, "move"?, "replace"?}` | `{"copied": n, "trashed": n}`; copies or moves files and folders into `targetPrefix`. `409 target_exists` with `{"conflicts": [up to 20 keys], "more"}` if files there would be replaced, unless `replace` is true; `409 duplicate_target` if two items would land on the same key. Nothing is transferred on a `409` |
@@ -155,7 +156,7 @@ Object keys travel in the `key` query parameter (URL-encoded).
 | `DELETE /api/v1/shares/{id}` | | `204`; that link stops working at once, the others keep working |
 | `POST /api/v1/buckets/{bucket}/uploads?key=` | | `{"uploadId"}` (files over 5 GiB) |
 | `PUT /api/v1/buckets/{bucket}/uploads/{id}/parts/{n}?key=` | raw body, ≥ 5 MiB except the last | `{"number","etag","size"}` |
-| `POST /api/v1/buckets/{bucket}/uploads/{id}/complete?key=` | `{"parts": [{"number","etag"}]}` | object |
+| `POST /api/v1/buckets/{bucket}/uploads/{id}/complete?key=` | `{"parts": [{"number","etag"}]}`; optional `If-None-Match: *` | object; `412 object_exists` if the name was taken meanwhile |
 | `DELETE /api/v1/buckets/{bucket}/uploads/{id}?key=` | | `204` |
 
 Objects carry `versionId` once their bucket has been versioned; objects of a
@@ -178,7 +179,7 @@ over a week ago are forgotten.
 | Method and path | Body | Response |
 |---|---|---|
 | `GET /api/v1/access-keys` | | `{"accessKeys": [key]}` (never secrets) |
-| `POST /api/v1/access-keys` | `{"name", "expiresAt"?, "allBuckets"?, "buckets"?: [...], "readOnly"?, "groups"?: [...], "password"?, "canCreateBuckets"?}` | `201` key **with `secretKey`**, shown only this once |
+| `POST /api/v1/access-keys` | `{"name", "enabled"? (default true), "expiresAt"?, "allBuckets"?, "buckets"?: [...], "readOnly"?, "groups"?: [...], "password"?, "canCreateBuckets"?}` | `201` key **with `secretKey`**, shown only this once |
 | `PATCH /api/v1/access-keys/{key}` | any of `name`, `enabled`, `expiresAt`, `noExpiry`, `allBuckets`, `buckets`, `readOnly`, `groups` (replaces the key's groups), `canCreateBuckets` | key |
 | `DELETE /api/v1/access-keys/{key}` | | `204`; its console sessions end, and it stops owning the buckets it created |
 | `PUT /api/v1/access-keys/{key}/password` | `{"password"}` | `204`: sets the user's console password; their sessions end |
@@ -203,14 +204,19 @@ the master key (`BIN_MASTER_KEY`, or `.bin/master.key` in the data directory).
 | Method and path | Body | Response |
 |---|---|---|
 | `GET /api/v1/groups` | | `{"groups": [group]}` |
-| `POST /api/v1/groups` | `{"name", "description"?, "buckets"?: [...], "readOnly"?, "members"?: [access keys]}` | `201` group |
-| `PATCH /api/v1/groups/{name}` | any of `description`, `enabled`, `buckets`, `readOnly`, `members` (replaces the list) | group |
+| `POST /api/v1/groups` | `{"name", "description"?, "allBuckets"?, "buckets"?: [...], "readOnly"?, "members"?: [access keys]}` | `201` group |
+| `PATCH /api/v1/groups/{name}` | any of `description`, `enabled`, `allBuckets`, `buckets`, `readOnly`, `members` (replaces the list) | group |
 | `DELETE /api/v1/groups/{name}` | | `204` |
 
 A group is
-`{"name","description","enabled","createdAt","buckets","readOnly","members"}`.
-Names use 1-64 letters, digits, `.`, `_` and `-`. An empty `buckets` list means
-every bucket.
+`{"name","description","enabled","createdAt","allBuckets","buckets","readOnly","members"}`.
+Names use 1-64 letters, digits, `.`, `_` and `-`. An empty `buckets` list
+sent without `allBuckets` means every bucket; with `"allBuckets": false` it
+means none.
+
+Deleting a bucket takes its name out of every key and group. One left without
+buckets has no access: a bucket created later with the same name must be given
+to it again.
 
 A key that belongs to at least one group gets its access from its groups,
 not from its own `buckets`/`readOnly`: it may do what any one of its
@@ -309,7 +315,7 @@ that was down catches up on its next run.
 
 | Method and path | Query | Response |
 |---|---|---|
-| `GET /api/v1/logs` | `after` (sequence number; 0: the latest lines), `limit` (up to 1000) | `{"entries": [{"seq","time","level","message","attrs"}], "latest"}`, oldest first |
+| `GET /api/v1/logs` | `after` (sequence number; 0: the latest lines), `limit` (up to 1000) | `{"entries": [{"seq","time","level","message","attrs"}], "latest", "started"}`, oldest first. The numbers start again from 1 when the server restarts, which `started` (its start time) tells |
 
 The server keeps its latest 2,000 log lines in memory, at the configured
 level. The console polls this endpoint; its own polling requests (logs,

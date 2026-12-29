@@ -78,6 +78,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Type check and build
         run: make web
+      - name: Unit tests
+        run: make test-web
       # Part of a build in git would give a clean clone a panel that names
       # files it does not have.
       - name: The build is not tracked by git

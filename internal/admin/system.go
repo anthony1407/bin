@@ -423,5 +423,6 @@ func (h *Handler) listLogs(w http.ResponseWriter, r *http.Request) {
 		limit = v
 	}
 	entries, latest := h.opts.LogRing.Since(after, limit)
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "latest": latest})
+	// The numbers start again with the server: started tells one run from another.
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "latest": latest, "started": h.started})
 }

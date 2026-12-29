@@ -1,6 +1,12 @@
 // Client for bin's admin API (docs/admin-api.md). Session cookies travel
 // automatically; state-changing requests add the CSRF token from the session.
 
+import type { LogPage } from "./lib/logFeed";
+import { sendParts } from "./lib/parts";
+import { isPassing, retry } from "./lib/retry";
+import { Slots } from "./lib/slots";
+import { MAX_TEXT_BYTES, readText, totalSize, type TextFile } from "./lib/textFile";
+
 /** What a refused copy or move would replace: ApiError.data of "target_exists". */
 export interface TransferConflict {
   conflicts: string[];
@@ -26,8 +32,7 @@ export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = {};
+async function request<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
   if (method !== "GET" && method !== "HEAD") headers["X-CSRF-Token"] = csrfToken;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch("/api/v1" + path, {
@@ -208,6 +213,8 @@ export interface Group {
   description: string;
   enabled: boolean;
   createdAt: string;
+  allBuckets: boolean;
+  /** Without allBuckets; none: no access. */
   buckets: string[];
   readOnly: boolean;
   members: string[];
@@ -314,7 +321,7 @@ export const api = {
   },
   loginProviders: () => request<LoginProviders>("GET", "/login/providers"),
   /** Server log lines after sequence number `after` (0: the latest ones). */
-  logs: (after: number) => request<{ entries: LogEntry[]; latest: number }>("GET", `/logs?after=${after}&limit=500`),
+  logs: (after: number) => request<LogPage>("GET", `/logs?after=${after}&limit=500`),
   /** The browser navigates here to start an OpenID sign-in. */
   openIDLoginURL: (next: string) => `/api/v1/login/openid?next=${enc(next)}`,
   async session() {
@@ -409,6 +416,10 @@ export const api = {
   shareLinks: (bucket: string, key: string) =>
     request<{ links: ShareLink[] }>("GET", `/buckets/${enc(bucket)}/shares?key=${enc(key)}`).then((r) => r.links),
   revokeShare: (id: string) => request<void>("DELETE", `/shares/${enc(id)}`),
+  /** Which of these keys hold an object, at most 1,000 at a time. */
+  existingObjects: (bucket: string, keys: string[]) =>
+    request<{ existing: string[] }>("POST", `/buckets/${enc(bucket)}/objects/existing`, { keys }).then((r) => r.existing),
+  /** `inline` shows the file and is not recorded as a download. */
   downloadURL: (bucket: string, key: string, inline = false, versionId?: string) =>
     `/api/v1/buckets/${enc(bucket)}/download?key=${enc(key)}${inline ? "&inline=1" : ""}${versionId ? `&versionId=${enc(versionId)}` : ""}`,
 
@@ -423,6 +434,8 @@ export const api = {
     /** Optional console password, so the user can sign in right away. */
     password?: string;
     canCreateBuckets?: boolean;
+    /** Leave out for an enabled key. */
+    enabled?: boolean;
   }) => request<AccessKey>("POST", "/access-keys", body),
   updateAccessKey: (
     key: string,
@@ -449,9 +462,9 @@ export const api = {
     request<void>("POST", "/account/password", { currentPassword, password }),
 
   groups: () => request<{ groups: Group[] }>("GET", "/groups").then((r) => r.groups),
-  createGroup: (body: { name: string; description?: string; buckets?: string[]; readOnly?: boolean; members?: string[] }) =>
+  createGroup: (body: { name: string; description?: string; allBuckets?: boolean; buckets?: string[]; readOnly?: boolean; members?: string[] }) =>
     request<Group>("POST", "/groups", body),
-  updateGroup: (name: string, body: Partial<{ description: string; enabled: boolean; buckets: string[]; readOnly: boolean; members: string[] }>) =>
+  updateGroup: (name: string, body: Partial<{ description: string; enabled: boolean; allBuckets: boolean; buckets: string[]; readOnly: boolean; members: string[] }>) =>
     request<Group>("PATCH", `/groups/${enc(name)}`, body),
   deleteGroup: (name: string) => request<void>("DELETE", `/groups/${enc(name)}`),
 
@@ -891,13 +904,51 @@ export async function downloadObject(bucket: string, object: ObjectInfo, onProgr
   setTimeout(() => URL.revokeObjectURL(href), 60_000);
 }
 
+// --- text files -----------------------------------------------------------------------
+
+/** Reads a text object for the editor: at most MAX_TEXT_BYTES of it, with the ETag to save it back. */
+export async function readObjectText(url: string): Promise<TextFile & { etag: string }> {
+  const res = await fetch(url, { headers: { Range: `bytes=0-${MAX_TEXT_BYTES - 1}` }, credentials: "same-origin" });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) onUnauthorized();
+    throw new ApiError(res.status, data.error ?? "error", data.message ?? res.statusText, data);
+  }
+  const data = new Uint8Array(await res.arrayBuffer());
+  return { ...readText(data, totalSize(res.status, res.headers.get("Content-Range"), data.length)), etag: res.headers.get("ETag") ?? "" };
+}
+
+/**
+ * Replaces the contents of an object, keeping its type and metadata. Fails
+ * with "object_changed" when it is no longer the one read with `etag`.
+ */
+export function saveObjectText(bucket: string, key: string, data: Uint8Array<ArrayBuffer>, etag: string): Promise<ObjectInfo> {
+  const url = `/api/v1/buckets/${enc(bucket)}/upload?key=${enc(key)}&edit=1`;
+  return send(url, new Blob([data]), "", () => {}, new AbortController().signal, { "If-Match": etag });
+}
+
 // --- uploads --------------------------------------------------------------------------
 
 const PART_SIZE = 16 * 1024 * 1024;
 const SINGLE_MAX = 64 * 1024 * 1024;
 
+// Browsers open six connections to a server. Uploads share four, whether they
+// are files or parts of one, so the rest of the panel keeps answering.
+const uploadSlots = new Slots(4);
+
+/** Sends one body of an upload when its turn comes. */
+async function put(...args: Parameters<typeof send>): Promise<any> {
+  const signal = args[4];
+  if (!(await uploadSlots.acquire(signal))) throw new ApiError(0, "aborted", "Upload cancelled.");
+  try {
+    return await send(...args);
+  } finally {
+    uploadSlots.release();
+  }
+}
+
 /** Sends one body with upload progress (fetch cannot report it). */
-function put(
+function send(
   url: string,
   body: Blob,
   contentType: string,
@@ -950,37 +1001,47 @@ export async function dropzoneUpload(
  * Uploads a file: one request up to 64 MiB, otherwise 16 MiB parts sent four
  * at a time through the multipart endpoints (needed beyond 5 GiB).
  */
+/**
+ * Uploads a file, in parts when it is large. Unless `replace` is set, it fails
+ * with "object_exists" when the name is taken.
+ */
 export async function uploadFile(
   bucket: string,
   key: string,
   file: File,
   onProgress: (sent: number) => void,
   signal: AbortSignal,
+  replace: boolean,
 ): Promise<ObjectInfo> {
+  const headers: Record<string, string> = replace ? {} : { "If-None-Match": "*" };
   const base = `/api/v1/buckets/${enc(bucket)}`;
   if (file.size <= SINGLE_MAX) {
-    return put(`${base}/upload?key=${enc(key)}`, file, file.type, onProgress, signal);
+    return put(`${base}/upload?key=${enc(key)}`, file, file.type, onProgress, signal, headers);
   }
   const { uploadId } = await request<{ uploadId: string }>("POST", `/buckets/${enc(bucket)}/uploads?key=${enc(key)}`);
   const count = Math.ceil(file.size / PART_SIZE);
   const sent = new Array(count).fill(0);
   const etags: { number: number; etag: string }[] = [];
-  let next = 0;
-  const worker = async () => {
-    while (next < count && !signal.aborted) {
-      const i = next++;
-      const blob = file.slice(i * PART_SIZE, Math.min(file.size, (i + 1) * PART_SIZE));
-      const res = await put(`${base}/uploads/${enc(uploadId)}/parts/${i + 1}?key=${enc(key)}`, blob, "", (n) => {
-        sent[i] = n;
-        onProgress(sent.reduce((a, b) => a + b, 0));
-      }, signal);
-      etags[i] = { number: i + 1, etag: res.etag };
-    }
+  const progress = (i: number, n: number) => {
+    sent[i] = n;
+    onProgress(sent.reduce((a, b) => a + b, 0));
   };
   try {
-    await Promise.all(Array.from({ length: Math.min(4, count) }, worker));
+    await sendParts(count, 4, signal, async (i, stop) => {
+      const blob = file.slice(i * PART_SIZE, Math.min(file.size, (i + 1) * PART_SIZE));
+      const url = `${base}/uploads/${enc(uploadId)}/parts/${i + 1}?key=${enc(key)}`;
+      // Hours of upload are not lost to a dropped connection: the part goes again.
+      const res = await retry(
+        () => {
+          progress(i, 0);
+          return put(url, blob, "", (n) => progress(i, n), stop);
+        },
+        { worthRetrying: (e) => e instanceof ApiError && e.code !== "aborted" && isPassing(e.status), signal: stop },
+      );
+      etags[i] = { number: i + 1, etag: res.etag };
+    });
     if (signal.aborted) throw new ApiError(0, "aborted", "Upload cancelled.");
-    return await request<ObjectInfo>("POST", `/buckets/${enc(bucket)}/uploads/${enc(uploadId)}/complete?key=${enc(key)}`, { parts: etags });
+    return await request<ObjectInfo>("POST", `/buckets/${enc(bucket)}/uploads/${enc(uploadId)}/complete?key=${enc(key)}`, { parts: etags }, headers);
   } catch (e) {
     request("DELETE", `/buckets/${enc(bucket)}/uploads/${enc(uploadId)}?key=${enc(key)}`).catch(() => {});
     throw e;

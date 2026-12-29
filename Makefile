@@ -6,7 +6,7 @@ DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X bin/internal/buildinfo.Version=$(VERSION) \
            -X bin/internal/buildinfo.Commit=$(COMMIT) -X bin/internal/buildinfo.Date=$(DATE)
 
-.PHONY: web build test vet image integration crash check
+.PHONY: web build test test-web vet image integration crash check
 
 ## web: build the panel into internal/webui/dist (needs Node; embedded by build)
 web:
@@ -19,6 +19,10 @@ build:
 ## test: unit and end-to-end tests (no Docker needed)
 test:
 	$(GO) test ./...
+
+## test-web: unit tests of the panel's logic (needs Node 24, no packages)
+test-web:
+	cd web && npm test
 
 ## vet: static checks and formatting
 vet:
@@ -39,4 +43,4 @@ crash: image
 	BIN_IMAGE=$(IMAGE) bash test/integration/crash.sh objects
 
 ## check: everything
-check: vet test integration crash
+check: vet test test-web integration crash

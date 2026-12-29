@@ -168,7 +168,10 @@ export function SavedExports() {
 }
 
 /** The export wizard: connection (with its name), then buckets, then progress. */
-function ExportModal({ target, onClose }: { target: ExportTarget | null; onClose: () => void }) {
+function ExportModal({ target: edited, onClose }: { target: ExportTarget | null; onClose: () => void }) {
+  // A new export exists from the moment it is saved, even if starting it then
+  // fails: trying again changes it instead of creating another.
+  const [target, setTarget] = useState(edited);
   const toast = useToast();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [name, setName] = useState(target?.name ?? "");
@@ -248,6 +251,7 @@ function ExportModal({ target, onClose }: { target: ExportTarget | null; onClose
         settings,
       };
       const saved = target ? await api.updateExportTarget(target.id, input) : await api.createExportTarget(input);
+      setTarget(saved);
       if (!runNow) {
         toast("ok", `Saved “${saved.name}”.`);
         onClose();

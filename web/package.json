@@ -8,6 +8,7 @@
     "css:watch": "tailwindcss -i src/styles.css -o src/generated/tailwind.css --watch",
     "dev": "tailwindcss -i src/styles.css -o src/generated/tailwind.css && vite",
     "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\"",
     "build": "tailwindcss -i src/styles.css -o src/generated/tailwind.css --minify && tsc --noEmit && vite build && node -e \"require('fs').writeFileSync('../internal/webui/dist/.gitkeep', '')\""
   },
   "dependencies": {

@@ -50,6 +50,7 @@ func TestMigrateScopes(t *testing.T) {
 		key("memberof", "App", `{"buckets":["photos"]}`, 1, 0),
 		key("ana", "ana", "", 0, 0),                // an import left it without access
 		key("svc", "Access key of luis", "", 0, 0), // this one too
+		`INSERT INTO buckets (name, created_at) VALUES ('photos', 1), ('a', 1)`,
 		`INSERT INTO groups (name, created_at, scope) VALUES ('admins', 1, ''), ('readers', 1, '{"readOnly":true}'), ('team', 1, '{"buckets":["a"]}')`,
 		`INSERT INTO group_members (group_name, access_key) VALUES ('admins', 'member'), ('team', 'memberro'), ('team', 'memberof')`,
 	))
@@ -66,6 +67,35 @@ func TestMigrateScopes(t *testing.T) {
 	for name, want := range map[string]string{"admins": `{"all":true}`, "readers": `{"readOnly":true,"all":true}`, "team": `{"buckets":["a"]}`} {
 		if g, err := s.GetGroup(ctx, name); err != nil || g.Scope != want {
 			t.Errorf("group %s: %q, want %q (%v)", name, g.Scope, want, err)
+		}
+	}
+}
+
+// Migration 23 takes the buckets deleted before it out of the scopes, without
+// turning a scope left empty into full access.
+func TestMigrateDeletedBuckets(t *testing.T) {
+	ctx := context.Background()
+	scopes := map[string]string{
+		"some": `{"buckets":["gone","photos","old"],"readOnly":true}`, "none": `{"buckets":["gone"]}`,
+		"intact": `{"buckets":["photos"]}`, "every": `{"all":true}`, "empty": "", "broken": "{",
+	}
+	want := map[string]string{
+		"some": `{"buckets":["photos"],"readOnly":true}`, "none": `{"buckets":[]}`,
+		"intact": `{"buckets":["photos"]}`, "every": `{"all":true}`, "empty": "", "broken": "{",
+	}
+	fill := []string{`INSERT INTO buckets (name, created_at) VALUES ('photos', 1)`}
+	for name, scope := range scopes {
+		fill = append(fill,
+			fmt.Sprintf(`INSERT INTO access_keys (access_key, secret_enc, created_at, scope) VALUES ('%s', 'x', 1, '%s')`, name, scope),
+			fmt.Sprintf(`INSERT INTO groups (name, created_at, scope) VALUES ('%s', 1, '%s')`, name, scope))
+	}
+	s := openTest(t, openOld(t, 22, fill...))
+	for name, scope := range want {
+		if k, err := s.GetAccessKey(ctx, name); err != nil || k.Scope != scope {
+			t.Errorf("key %s: %q, want %q (%v)", name, k.Scope, scope, err)
+		}
+		if g, err := s.GetGroup(ctx, name); err != nil || g.Scope != scope {
+			t.Errorf("group %s: %q, want %q (%v)", name, g.Scope, scope, err)
 		}
 	}
 }
